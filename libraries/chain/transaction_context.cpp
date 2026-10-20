@@ -4,10 +4,12 @@
 #include <eosio/chain/authorization_manager.hpp>
 #include <eosio/chain/exceptions.hpp>
 #include <eosio/chain/resource_limits.hpp>
+#include <eosio/chain/resource_limits_private.hpp>
 #include <eosio/chain/generated_transaction_object.hpp>
 #include <eosio/chain/transaction_object.hpp>
 #include <eosio/chain/global_property_object.hpp>
 #include <eosio/chain/deep_mind.hpp>
+#include <eosio/chain/ultra_consensus.hpp>
 
 #include <bit>
 
@@ -40,7 +42,8 @@ namespace eosio::chain {
                                              transaction_checktime_timer&& tmr,
                                              action_digests_t::store_which_t store_which,
                                              fc::time_point s,
-                                             transaction_metadata::trx_type type)
+                                             transaction_metadata::trx_type type,
+                                             transaction_receipt_header::status_enum status )
    :control(c)
    ,packed_trx(t)
    ,id(trx_id)
@@ -50,6 +53,7 @@ namespace eosio::chain {
    ,executed_action_receipts(store_which)
    ,transaction_timer(std::move(tmr))
    ,trx_type(type)
+   ,trx_status(status)
    ,pseudo_start(s)
    {
       initialize();
@@ -69,7 +73,9 @@ namespace eosio::chain {
    }
 
    void transaction_context::initialize() {
-      if (!control.skip_db_sessions() && !is_read_only()) {
+      const bool force_undo = (trx_status == transaction_receipt_header::soft_fail ||
+                               trx_status == transaction_receipt_header::hard_fail);
+      if ((!control.skip_db_sessions() || force_undo) && !is_read_only()) {
          undo_session.emplace(control.mutable_db().start_undo_session(true));
       }
 
@@ -111,6 +117,12 @@ namespace eosio::chain {
       EOS_ASSERT( !is_initialized, transaction_exception, "cannot initialize twice" );
       init_net_usage = initial_net_usage;
 
+      const transaction& trx = packed_trx.get_transaction();
+      if( ultra::is_ultra_mode() && control.is_builtin_activated(builtin_protocol_feature_t::disable_deferred) ) {
+         EOS_ASSERT( trx.delay_sec.value == 0, ultra_disable_deferred_transactions_exception,
+                     "Transaction cannot have a delay, deferred transactions are disabled" );
+      }
+
       // set maximum to a semi-valid deadline to allow for pause math and conversion to dates for logging
       const fc::time_point far_future_time = start + fc::days(7*52);
       if( block_deadline == fc::time_point::maximum() ) block_deadline = far_future_time;
@@ -142,7 +154,6 @@ namespace eosio::chain {
          _deadline = start + objective_duration_limit;
       }
 
-      const transaction& trx = packed_trx.get_transaction();
       // Possibly lower net_limit to optional limit set in the transaction header
       uint64_t trx_specified_net_usage_limit = static_cast<uint64_t>(trx.max_net_usage_words.value) * 8;
       if( trx_specified_net_usage_limit > 0 && trx_specified_net_usage_limit <= net_limit ) {
@@ -161,6 +172,49 @@ namespace eosio::chain {
          }
       }
 
+      name payer;
+      if( ultra::is_ultra_mode() ) {
+         payer = trx.get_payer();
+         if( payer != name() ) {
+            uint64_t total_predicate_cpu_us = 0;
+            predicate_actions.clear();
+            for( const auto& act : trx.actions ) {
+               account_name pred_contract;
+               action_name pred_action;
+               uint64_t max_cpu_us = 0;
+               bool found = ultra::find_payer_predicate( control.db(), payer, act.account, act.name, pred_contract, pred_action, max_cpu_us );
+               EOS_ASSERT( found, ultra_predicate_system_predicate_action_not_allowed_exception,
+                           "Action is not allowed by payer predicate" );
+               total_predicate_cpu_us += max_cpu_us;
+               if( pred_contract != account_name() && pred_action != action_name() ) {
+                  predicate_actions.push_back( ultra_predicate_action{act.account, act.name, pred_contract, pred_action} );
+               }
+            }
+
+            uint64_t net_for_pred = initial_net_usage;
+            if( delay != fc::microseconds() && trx.delay_sec.value == 0 ) {
+               net_for_pred += static_cast<uint64_t>(cfg.base_per_transaction_net_usage)
+                               + static_cast<uint64_t>(config::transaction_id_net_usage);
+            }
+
+            const auto& rl_cfg = control.db().get<resource_limits::resource_limits_config_object>();
+            uint64_t net_in_cpu = resource_limits::impl::operator*(
+               net_for_pred,
+               resource_limits::ratio{rl_cfg.cpu_limit_parameters.max, rl_cfg.net_limit_parameters.max}
+            );
+            uint64_t pred_in_net = resource_limits::impl::operator*(
+               total_predicate_cpu_us,
+               resource_limits::ratio{rl_cfg.net_limit_parameters.max, rl_cfg.cpu_limit_parameters.max}
+            );
+            uint64_t min_cpu = (pred_in_net > net_for_pred) ? total_predicate_cpu_us : net_in_cpu;
+            if( min_cpu <= static_cast<uint64_t>(objective_duration_limit.count()) ) {
+               objective_duration_limit = fc::microseconds(min_cpu);
+               billing_timer_exception_code = ultra_predicate_system_maximum_power_usage_exceeded::code_value;
+               _deadline = start + objective_duration_limit;
+            }
+         }
+      }
+
       initial_objective_duration_limit = objective_duration_limit;
       int64_t account_net_limit = 0;
       int64_t account_cpu_limit = 0;
@@ -170,7 +224,13 @@ namespace eosio::chain {
             validate_cpu_usage_to_bill( billed_cpu_time_us, std::numeric_limits<int64_t>::max(), false, subjective_cpu_bill_us); // Fail early if the amount to be billed is too high
 
          // Record accounts to be billed for network and CPU usage
-         if( control.is_builtin_activated(builtin_protocol_feature_t::only_bill_first_authorizer) ) {
+         if( ultra::is_ultra_mode() ) {
+            if( payer != name() ) {
+               bill_to_accounts.insert( payer );
+            } else {
+               bill_to_accounts.insert( trx.first_authorizer() );
+            }
+         } else if( control.is_builtin_activated(builtin_protocol_feature_t::only_bill_first_authorizer) ) {
             bill_to_accounts.insert( trx.first_authorizer() );
          } else {
             for( const auto& act : trx.actions ) {
@@ -329,6 +389,11 @@ namespace eosio::chain {
 
    void transaction_context::init_for_deferred_trx( fc::time_point p )
    {
+      if( ultra::is_ultra_mode() ) {
+         EOS_ASSERT( !control.is_builtin_activated(builtin_protocol_feature_t::disable_deferred),
+                     ultra_disable_deferred_transactions_exception,
+                     "Deferred transactions are disabled." );
+      }
       const transaction& trx = packed_trx.get_transaction();
       if( (trx.expiration.sec_since_epoch() != 0) && (trx.transaction_extensions.size() > 0) ) {
          disallow_transaction_extensions( "no transaction extensions supported yet for deferred transactions" );
@@ -356,19 +421,46 @@ namespace eosio::chain {
                }
             }
 
+            std::set<size_t> predicate_trace_indices;
             if( delay == fc::microseconds() ) {
-               for( const auto& act : trx.actions ) {
-                  schedule_action( act, act.account, false, 0, 0 );
+               if( ultra::is_ultra_mode() && !predicate_actions.empty() ) {
+                  name payer = trx.get_payer();
+                  for( const auto& act : trx.actions ) {
+                     auto it = std::find_if( predicate_actions.begin(), predicate_actions.end(), [&](const auto& p) {
+                        return p.act_account == act.account && p.act_name == act.name;
+                     });
+                     if( it != predicate_actions.end() ) {
+                        action pred_act{ vector<permission_level>{{payer, "payer"_n}}, it->pred_account, it->pred_name, act.data };
+                        uint32_t ord = schedule_action( std::move(pred_act), it->pred_account, false, 0, 0 );
+                        predicate_trace_indices.insert( ord );
+                     }
+                     schedule_action( act, act.account, false, 0, 0 );
+                  }
+               } else {
+                  for( const auto& act : trx.actions ) {
+                     schedule_action( act, act.account, false, 0, 0 );
+                  }
                }
             }
 
             auto& action_traces = trace->action_traces;
             uint32_t num_original_actions_to_execute = action_traces.size();
             for( uint32_t i = 1; i <= num_original_actions_to_execute; ++i ) {
-               execute_action( i, 0 );
+               if( !predicate_trace_indices.empty() && predicate_trace_indices.count(i) > 0 ) {
+                  apply_context acontext( control, *this, i, 0, true );
+                  if (auto dm_logger = control.get_deep_mind_logger(is_transient())) {
+                     dm_logger->on_input_action();
+                  }
+                  acontext.exec();
+               } else {
+                  execute_action( i, 0 );
+               }
             }
 
             if( delay != fc::microseconds() ) {
+               if( ultra::is_ultra_mode() && control.is_builtin_activated(builtin_protocol_feature_t::disable_deferred) ) {
+                  EOS_THROW( ultra_disallowed_transaction_delay, "deferred transactions are disabled" );
+               }
                schedule_transaction();
             }
 
@@ -398,6 +490,9 @@ namespace eosio::chain {
          auto& am = control.get_mutable_authorization_manager();
          for( const auto& act : trx.actions ) {
             for( const auto& auth : act.authorization ) {
+               if( ultra::is_ultra_mode() && auth.permission == "payer"_n ) {
+                  continue;
+               }
                am.update_permission_usage( am.get_permission(auth) );
             }
          }
@@ -431,6 +526,47 @@ namespace eosio::chain {
          tx_cpu_usage_reason = tx_cpu_usage_exceeded_reason::account_cpu_limit;
       }
 
+      if( ultra::is_ultra_mode() ) {
+         auto now = fc::time_point::now();
+         trace->elapsed = now - start;
+
+         update_billed_cpu_time( now );
+
+         const auto& rl_cfg = control.db().get<resource_limits::resource_limits_config_object>();
+         uint64_t unified_cpu_usage = static_cast<uint64_t>(billed_cpu_time_us);
+         uint64_t unified_net_usage = trace->net_usage;
+         uint64_t net_in_cpu = resource_limits::impl::operator*(
+            unified_net_usage,
+            resource_limits::ratio{rl_cfg.cpu_limit_parameters.max, rl_cfg.net_limit_parameters.max}
+         );
+         uint64_t cpu_in_net = resource_limits::impl::operator*(
+            unified_cpu_usage,
+            resource_limits::ratio{rl_cfg.net_limit_parameters.max, rl_cfg.cpu_limit_parameters.max}
+         );
+         if( cpu_in_net > unified_net_usage ) {
+            unified_net_usage = cpu_in_net;
+         } else {
+            unified_cpu_usage = net_in_cpu;
+         }
+         unified_net_usage = ((unified_net_usage + 7)/8)*8;
+
+         eager_net_limit = net_limit;
+         check_net_usage();
+
+         validate_cpu_usage_to_bill( unified_cpu_usage, account_cpu_limit, true, subjective_cpu_bill_us );
+
+         rl.add_transaction_usage( bill_to_accounts, unified_cpu_usage, unified_net_usage,
+                                   block_timestamp_type(control.pending_block_time()).slot, is_transient() );
+
+         if( control.is_builtin_activated(builtin_protocol_feature_t::separate_usage_billing) ) {
+            trace->net_usage = ((trace->net_usage + 7)/8)*8;
+         } else {
+            billed_cpu_time_us = static_cast<int64_t>(unified_cpu_usage);
+            trace->net_usage = unified_net_usage;
+         }
+         return;
+      }
+
       trace->net_usage = ((trace->net_usage + 7)/8)*8; // Round up to nearest multiple of word size (8 bytes)
 
       eager_net_limit = net_limit;
@@ -445,6 +581,73 @@ namespace eosio::chain {
 
       rl.add_transaction_usage( bill_to_accounts, static_cast<uint64_t>(billed_cpu_time_us), trace->net_usage,
                                 block_timestamp_type(control.pending_block_time()).slot, is_transient() ); // Should never fail
+   }
+
+   void transaction_context::finalize_failed( uint64_t packed_trx_unprunable_size, uint64_t packed_trx_prunable_size ) {
+      auto now = fc::time_point::now();
+      trace->elapsed = now - start;
+
+      update_billed_cpu_time( now );
+
+      const auto& rl_cfg = control.db().get<resource_limits::resource_limits_config_object>();
+      const auto& cfg = control.get_global_properties().configuration;
+
+      if( objective_duration_limit.count() > 0 && billed_cpu_time_us > objective_duration_limit.count() ) {
+         billed_cpu_time_us = objective_duration_limit.count();
+      }
+      if( billed_cpu_time_us < static_cast<int64_t>(cfg.min_transaction_cpu_usage) ) {
+         billed_cpu_time_us = static_cast<int64_t>(cfg.min_transaction_cpu_usage);
+      }
+
+      if( trace->net_usage == 0 ) {
+         uint64_t discounted_size_for_pruned_data = packed_trx_prunable_size;
+         if( cfg.context_free_discount_net_usage_den > 0
+             && cfg.context_free_discount_net_usage_num < cfg.context_free_discount_net_usage_den )
+         {
+            discounted_size_for_pruned_data *= cfg.context_free_discount_net_usage_num;
+            discounted_size_for_pruned_data = ( discounted_size_for_pruned_data + cfg.context_free_discount_net_usage_den - 1 )
+                                                                                       / cfg.context_free_discount_net_usage_den;
+         }
+         trace->net_usage = static_cast<uint64_t>(cfg.base_per_transaction_net_usage)
+                            + packed_trx_unprunable_size + discounted_size_for_pruned_data;
+      }
+
+      uint64_t unified_cpu_usage = static_cast<uint64_t>(billed_cpu_time_us);
+      uint64_t unified_net_usage = trace->net_usage;
+      uint64_t net_in_cpu = resource_limits::impl::operator*(
+         unified_net_usage,
+         resource_limits::ratio{rl_cfg.cpu_limit_parameters.max, rl_cfg.net_limit_parameters.max}
+      );
+      uint64_t cpu_in_net = resource_limits::impl::operator*(
+         unified_cpu_usage,
+         resource_limits::ratio{rl_cfg.net_limit_parameters.max, rl_cfg.cpu_limit_parameters.max}
+      );
+      if( cpu_in_net > unified_net_usage ) {
+         unified_net_usage = cpu_in_net;
+      } else {
+         unified_cpu_usage = net_in_cpu;
+      }
+      unified_net_usage = ((unified_net_usage + 7)/8)*8;
+
+      if( bill_to_accounts.empty() ) {
+         const transaction& trx = packed_trx.get_transaction();
+         name payer = trx.get_payer();
+         if( payer == name() ) {
+            payer = trx.first_authorizer();
+         }
+         bill_to_accounts.insert( payer );
+      }
+
+      auto& rl = control.get_mutable_resource_limits_manager();
+      rl.add_transaction_usage( bill_to_accounts, unified_cpu_usage, unified_net_usage,
+                                block_timestamp_type(control.pending_block_time()).slot, is_transient() );
+
+      if( control.is_builtin_activated(builtin_protocol_feature_t::separate_usage_billing) ) {
+         trace->net_usage = ((trace->net_usage + 7)/8)*8;
+      } else {
+         billed_cpu_time_us = static_cast<int64_t>(unified_cpu_usage);
+         trace->net_usage = unified_net_usage;
+      }
    }
 
    void transaction_context::squash() {
@@ -514,6 +717,10 @@ namespace eosio::chain {
       } else if( deadline_exception_code == block_cpu_usage_exceeded::code_value ) {
          EOS_THROW( block_cpu_usage_exceeded,
                      "not enough time left in block to complete executing transaction ${billing_timer}us",
+                     ("now", now)("deadline", _deadline)("start", start)("billing_timer", now - pseudo_start) );
+      } else if( deadline_exception_code == ultra_predicate_system_maximum_power_usage_exceeded::code_value ) {
+         EOS_THROW( ultra_predicate_system_maximum_power_usage_exceeded,
+                     "not enough power allowed by payer predicate to complete executing transaction",
                      ("now", now)("deadline", _deadline)("start", start)("billing_timer", now - pseudo_start) );
       } else if( deadline_exception_code == tx_cpu_usage_exceeded::code_value ) {
          std::string assert_msg = "transaction ${id} was executing for too long ${billing_timer}us";
@@ -675,8 +882,12 @@ namespace eosio::chain {
       // Assumes rl.update_account_usage( bill_to_accounts, block_timestamp_type(control.pending_block_time()).slot ) was already called prior
 
       // Calculate the new highest network usage and CPU time that all of the billed accounts can afford to be billed
-      auto& rl = control.get_mutable_resource_limits_manager();
       const static int64_t large_number_no_overflow = std::numeric_limits<int64_t>::max()/2;
+      if( ultra::is_ultra_mode() ) {
+         return std::make_tuple(large_number_no_overflow, large_number_no_overflow, false, false);
+      }
+
+      auto& rl = control.get_mutable_resource_limits_manager();
       int64_t account_net_limit = large_number_no_overflow;
       int64_t account_cpu_limit = large_number_no_overflow;
       bool greylisted_net = false;
@@ -866,10 +1077,12 @@ namespace eosio::chain {
             auto* actor = db.find<account_object, by_name>(auth.actor);
             EOS_ASSERT( actor  != nullptr, transaction_exception,
                         "action's authorizing actor '${account}' does not exist", ("account", auth.actor) );
-            EOS_ASSERT( auth_manager.find_permission(auth) != nullptr, transaction_exception,
-                        "action's authorizations include a non-existent permission: ${permission}",
-                        ("permission", auth) );
-            if( enforce_actor_whitelist_blacklist )
+            if( !(ultra::is_ultra_mode() && auth.permission == "payer"_n) ) {
+               EOS_ASSERT( auth_manager.find_permission(auth) != nullptr, transaction_exception,
+                           "action's authorizations include a non-existent permission: ${permission}",
+                           ("permission", auth) );
+            }
+            if( enforce_actor_whitelist_blacklist || ultra::is_ultra_mode() )
                actors.insert( auth.actor );
          }
       }
@@ -877,6 +1090,9 @@ namespace eosio::chain {
 
       if( enforce_actor_whitelist_blacklist ) {
          control.check_actor_list( actors );
+      }
+      if( ultra::is_ultra_mode() && control.is_speculative_block() ) {
+         ultra::check_account_blacklist_greylist_ultra( control, actors );
       }
    }
 
@@ -900,3 +1116,4 @@ namespace eosio::chain {
    }
 
 } /// eosio::chain
+

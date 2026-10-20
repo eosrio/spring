@@ -258,6 +258,8 @@ void chain_plugin::set_program_options(options_description& cli, options_descrip
    std::string default_wasm_runtime_str= eosio::chain::wasm_interface::vm_type_string(eosio::chain::config::default_wasm_runtime);
 
    cfg.add_options()
+         ("ultra-mode", bpo::bool_switch()->default_value(false),
+          "Enable Ultra blockchain consensus compatibility mode")
          ("blocks-dir", bpo::value<std::filesystem::path>()->default_value("blocks"),
           "the location of the blocks directory (absolute path or relative to application data dir)")
          ("blocks-log-stride", bpo::value<uint32_t>(),
@@ -491,6 +493,10 @@ chain_plugin_impl::do_hard_replay(const variables_map& options) {
 void chain_plugin_impl::plugin_initialize(const variables_map& options) {
    try {
       ilog("initializing chain plugin");
+      if( options.count( "ultra-mode" ) && options.at( "ultra-mode" ).as<bool>() ) {
+         ilog( "Ultra consensus compatibility mode enabled" );
+         eosio::chain::ultra::set_ultra_mode( true );
+      }
 
       try {
          genesis_state gs; // Check if EOSIO_ROOT_KEY is bad
@@ -874,6 +880,9 @@ void chain_plugin_impl::plugin_initialize(const variables_map& options) {
                        ("genesis", genesis_file));
 
             genesis_state provided_genesis = fc::json::from_file( genesis_file ).as<genesis_state>();
+            if( eosio::chain::ultra::is_ultra_mode() ) {
+               provided_genesis.initial_configuration.make_proportional_block_resources();
+            }
 
             if( options.count( "genesis-timestamp" ) ) {
                provided_genesis.initial_timestamp = calculate_genesis_timestamp( options.at( "genesis-timestamp" ).as<string>() );

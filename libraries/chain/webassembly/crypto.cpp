@@ -90,6 +90,24 @@ namespace eosio::chain::webassembly {
       }
    }
 
+   int32_t interface::string_to_public_key( legacy_span<char> pubkey_str, legacy_span<char> pub ) {
+      std::string str( pubkey_str.data(), strnlen( pubkey_str.data(), pubkey_str.size() ) );
+      fc::crypto::public_key pubkey( str );
+      EOS_ASSERT( pubkey.valid(), wasm_execution_error, "public key was invalid" );
+      if( pubkey.which() >= config::genesis_num_supported_key_types ) {
+         EOS_ASSERT( pub.size() >= 33, wasm_execution_error,
+                     "destination buffer must at least be able to hold an ECC public key" );
+         auto packed_pubkey = fc::raw::pack( pubkey );
+         auto copy_size = std::min<size_t>( pub.size(), packed_pubkey.size() );
+         std::memcpy( pub.data(), packed_pubkey.data(), copy_size );
+         return packed_pubkey.size();
+      } else {
+         fc::datastream<char*> out_ds( pub.data(), pub.size() );
+         fc::raw::pack( out_ds, pubkey );
+         return out_ds.tellp();
+      }
+   }
+
    void interface::assert_sha256(legacy_span<const char> data, legacy_ptr<const fc::sha256> hash_val) const {
       auto result = context.trx_context.hash_with_checktime<fc::sha256>( data.data(), data.size() );
       EOS_ASSERT( result == *hash_val, crypto_api_exception, "hash mismatch" );

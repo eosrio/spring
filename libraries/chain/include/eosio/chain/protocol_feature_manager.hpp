@@ -39,6 +39,10 @@ enum class builtin_protocol_feature_t : uint32_t {
    disable_deferred_trxs_stage_1 = 22,
    disable_deferred_trxs_stage_2 = 23,
    savanna = 24,
+   assert_code_name_what_message = 25,
+   disable_deferred = 26,
+   bill_failed_transactions = 27,
+   separate_usage_billing = 28,
    reserved_private_fork_protocol_features = 500000,
 };
 
@@ -56,6 +60,7 @@ struct builtin_protocol_feature_spec {
 };
 
 extern const std::unordered_map<builtin_protocol_feature_t, builtin_protocol_feature_spec, enum_hash<builtin_protocol_feature_t>> builtin_protocol_feature_codenames;
+extern const std::unordered_map<builtin_protocol_feature_t, builtin_protocol_feature_spec, enum_hash<builtin_protocol_feature_t>> ultra_builtin_protocol_feature_codenames;
 
 const char* builtin_protocol_feature_codename( builtin_protocol_feature_t );
 

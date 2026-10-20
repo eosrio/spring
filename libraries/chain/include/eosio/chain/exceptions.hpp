@@ -679,4 +679,41 @@ namespace eosio { namespace chain {
                                  3260000, "Finalizer exception" )
       FC_DECLARE_DERIVED_EXCEPTION( finalizer_safety_exception, finalizer_exception,
                                     3260001, "Finalizer safety file exception" )
+
+   FC_DECLARE_DERIVED_EXCEPTION( eosio_assert_code_name_what_message_exception, action_validate_exception,
+                                 3050015, "eosio_assert_code_name_what_message assertion failure" )
+
+   FC_DECLARE_DERIVED_EXCEPTION( ultra_predicate_system_exception, chain_exception,
+                                 4000000, "Ultra predicate system exception" )
+      FC_DECLARE_DERIVED_EXCEPTION( ultra_predicate_system_predicate_action_not_allowed_exception, ultra_predicate_system_exception,
+                                    4000002, "Action is not allowed by payer predicate" )
+      FC_DECLARE_DERIVED_EXCEPTION( ultra_predicate_system_maximum_power_usage_exceeded, ultra_predicate_system_exception,
+                                    4000003, "Payer predicate execution time exceeded" )
+   using ultra_predicate_system_predicate_execution_time_exceeded_exception = ultra_predicate_system_maximum_power_usage_exceeded;
+
+   FC_DECLARE_DERIVED_EXCEPTION( ultra_tx_queue_ranking_exception, chain_exception,
+                                 4010000, "Unknown ranking algorithm specified" )
+   FC_DECLARE_DERIVED_EXCEPTION( ultra_negative_account_rate_limited_arrival, transaction_exception,
+                                 4010001, "Account arrival rate limited due to negative power" )
+   FC_DECLARE_DERIVED_EXCEPTION( ultra_negative_account_rate_limited_execution, transaction_exception,
+                                 4010002, "Account execution rate limited due to negative power" )
+
+   FC_DECLARE_DERIVED_EXCEPTION( ultra_blacklist_greylist_exception, chain_exception,
+                                 4030000, "Ultra blacklist/greylist exception" )
+      FC_DECLARE_DERIVED_EXCEPTION( ultra_blacklist_exception, ultra_blacklist_greylist_exception,
+                                    4030001, "Account is blacklisted because of user violation" )
+      FC_DECLARE_DERIVED_EXCEPTION( ultra_greylist_exception, ultra_blacklist_greylist_exception,
+                                    4030002, "Account is greylisted because of user violation" )
+
+   FC_DECLARE_DERIVED_EXCEPTION( ultra_disallowed_deferred_transaction_intrinsic, chain_exception,
+                                 4050000, "Transaction uses disallowed deferred intrinsic" )
+   FC_DECLARE_DERIVED_EXCEPTION( ultra_disable_deferred_transactions_exception, chain_exception,
+                                 4050001, "Deferred transactions are disabled" )
+   FC_DECLARE_DERIVED_EXCEPTION( ultra_disallowed_transaction_delay, chain_exception,
+                                 4050002, "Transaction utilizes a delay which is currently disabled" )
+
+   FC_DECLARE_DERIVED_EXCEPTION( apply_block_transaction_soft_failure, chain_exception,
+                                 4060000, "Transaction soft failure during apply_block" )
 } } // eosio::chain
+
+

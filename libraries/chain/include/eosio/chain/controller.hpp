@@ -219,7 +219,8 @@ namespace eosio::chain {
          transaction_trace_ptr push_transaction( const transaction_metadata_ptr& trx,
                                                  fc::time_point deadline, fc::microseconds max_transaction_time,
                                                  uint32_t billed_cpu_time_us, bool explicit_billed_cpu_time,
-                                                 int64_t subjective_cpu_bill_us );
+                                                 int64_t subjective_cpu_bill_us,
+                                                 transaction_receipt_header::status_enum status = transaction_receipt_header::executed );
 
          /**
           * Attempt to execute a specific transaction in our deferred trx database
@@ -513,6 +514,19 @@ namespace eosio::chain {
       void register_update_speculative_block_metrics(std::function<void(speculative_block_metrics)>&&);
       void register_update_incoming_block_metrics(std::function<void(incoming_block_metrics)>&&);
 
+      struct billing_cfg {
+         bool                  on = false;
+         std::vector<uint32_t> hard_failure_codes;
+         std::vector<uint32_t> soft_failure_codes;
+         uint8_t               strategy = 0;
+      };
+
+      std::optional<billing_cfg> get_failed_txn_billing_cfg()const;
+      bool is_failed_txn_billing_enabled()const;
+      bool failure_is_billable_objective(uint32_t code)const;
+      bool failure_is_billable_subjective(uint32_t code)const;
+      void set_deadline_exception_billable(bool val);
+
       private:
          const my_finalizers_t& get_node_finalizers() const;  // used for tests (purpose is inspecting fsi).
 
@@ -528,3 +542,4 @@ namespace eosio::chain {
 }  /// eosio::chain
 
 FC_REFLECT(eosio::chain::peerkeys_t, (producer_name)(peer_key))
+FC_REFLECT(eosio::chain::controller::billing_cfg, (on)(hard_failure_codes)(soft_failure_codes)(strategy))

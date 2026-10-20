@@ -82,6 +82,9 @@ namespace webassembly {
           * @param[out] cpu_weight - output to hold cpu weight.
          */
          void get_resource_limits(account_name account, legacy_ptr<int64_t, 8> ram_bytes, legacy_ptr<int64_t, 8> net_weight, legacy_ptr<int64_t, 8> cpu_weight) const;
+         void get_account_ram_usage(account_name account, legacy_ptr<int64_t, 8> ram_bytes);
+         void get_account_power_usage(account_name account, legacy_ptr<int64_t, 8> power_usage);
+         void set_tx_ranking_algorithm(legacy_ptr<const uint32_t, 4> algo);
 
           /**
            * Get the current wasm limits configuration.
@@ -641,6 +644,8 @@ namespace webassembly {
           * @param error_code - the error code associated.
          */
          void eosio_assert_code(bool condition, uint64_t error_code) const;
+         void eosio_assert_code_name_what_message(bool condition, uint64_t error_code, null_terminated_ptr error_name, null_terminated_ptr error_what, null_terminated_ptr error_message);
+         int32_t string_to_public_key(legacy_span<char> pubkey_str, legacy_span<char> pub);
 
          /**
           * This method will abort execution of wasm without failing the contract.

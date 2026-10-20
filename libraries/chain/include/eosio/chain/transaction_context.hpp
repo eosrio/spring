@@ -115,7 +115,8 @@ namespace eosio::chain {
                               transaction_checktime_timer&& timer,
                               action_digests_t::store_which_t sad,
                               fc::time_point start,
-                              transaction_metadata::trx_type type);
+                              transaction_metadata::trx_type type,
+                              transaction_receipt_header::status_enum status = transaction_receipt_header::executed );
          ~transaction_context();
 
          void init_for_implicit_trx();
@@ -127,6 +128,8 @@ namespace eosio::chain {
 
          void exec();
          void finalize();
+         void finalize_failed( uint64_t packed_trx_unprunable_size,
+                               uint64_t packed_trx_prunable_size );
          void squash();
          void undo();
 
@@ -237,9 +240,18 @@ namespace eosio::chain {
 
          transaction_checktime_timer   transaction_timer;
 
+         struct ultra_predicate_action {
+            account_name act_account;
+            action_name  act_name;
+            account_name pred_account;
+            action_name  pred_name;
+         };
+         std::vector<ultra_predicate_action> predicate_actions;
+
    private:
          bool                          is_initialized = false;
          transaction_metadata::trx_type trx_type;
+         transaction_receipt_header::status_enum trx_status = transaction_receipt_header::executed;
 
          uint64_t                      net_limit = 0;
          bool                          net_limit_due_to_block = true;

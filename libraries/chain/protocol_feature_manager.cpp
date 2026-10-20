@@ -365,14 +365,47 @@ host function call will trigger a transition to the Savanna consensus algorithm.
          } )
    ;
 
+   const std::unordered_map<builtin_protocol_feature_t, builtin_protocol_feature_spec, enum_hash<builtin_protocol_feature_t>>
+   ultra_builtin_protocol_feature_codenames = {
+      { builtin_protocol_feature_t::assert_code_name_what_message, builtin_protocol_feature_spec{
+         "ASSERT_CODE_NAME_WHAT_MESSAGE",
+         fc::variant("86f62fe597c7ddb18e14477bb2429eb1ee6c296a47bf8f7240aff6944166ff6c").as<digest_type>(),
+         {}
+      } },
+      { builtin_protocol_feature_t::disable_deferred, builtin_protocol_feature_spec{
+         "DISABLE_DEFERRED",
+         fc::variant("086466d278efe08d9be42a547a2bb8e93b9f3092befbd2042683cad6d17805dd").as<digest_type>(),
+         {}
+      } },
+      { builtin_protocol_feature_t::bill_failed_transactions, builtin_protocol_feature_spec{
+         "BILL_FAILED_TRANSACTIONS",
+         fc::variant("f0053bba76d93f1e5434c1cf87fa45f9e3f2e0dd0074f9183a5ac8a33b601dde").as<digest_type>(),
+         {}
+      } },
+      { builtin_protocol_feature_t::separate_usage_billing, builtin_protocol_feature_spec{
+         "SEPARATE_USAGE_BILLING",
+         fc::variant("7b3fd53e675e5bb9b73a9249ac63d93011ed9cfa83100f455b577423c33bd04d").as<digest_type>(),
+         {}
+      } }
+   };
+
+   static const builtin_protocol_feature_spec* find_builtin_spec( builtin_protocol_feature_t codename ) {
+      auto itr = builtin_protocol_feature_codenames.find( codename );
+      if( itr != builtin_protocol_feature_codenames.end() ) return &itr->second;
+      if( ultra::is_ultra_mode() ) {
+         auto uitr = ultra_builtin_protocol_feature_codenames.find( codename );
+         if( uitr != ultra_builtin_protocol_feature_codenames.end() ) return &uitr->second;
+      }
+      return nullptr;
+   }
 
    const char* builtin_protocol_feature_codename( builtin_protocol_feature_t codename ) {
-      auto itr = builtin_protocol_feature_codenames.find( codename );
-      EOS_ASSERT( itr != builtin_protocol_feature_codenames.end(), protocol_feature_validation_exception,
+      const auto* spec = find_builtin_spec( codename );
+      EOS_ASSERT( spec != nullptr, protocol_feature_validation_exception,
                   "Unsupported builtin_protocol_feature_t passed to builtin_protocol_feature_codename: ${codename}",
                   ("codename", static_cast<uint32_t>(codename)) );
 
-      return itr->second.codename;
+      return spec->codename;
    }
 
    protocol_feature_base::protocol_feature_base( protocol_feature_t feature_type,
@@ -419,12 +452,12 @@ host function call will trigger a transition to the Savanna consensus algorithm.
    :protocol_feature_base( protocol_feature_t::builtin, description_digest, std::move(dependencies), restrictions )
    ,_codename(codename)
    {
-      auto itr = builtin_protocol_feature_codenames.find( codename );
-      EOS_ASSERT( itr != builtin_protocol_feature_codenames.end(), protocol_feature_validation_exception,
+      const auto* spec = find_builtin_spec( codename );
+      EOS_ASSERT( spec != nullptr, protocol_feature_validation_exception,
                   "Unsupported builtin_protocol_feature_t passed to constructor: ${codename}",
                   ("codename", static_cast<uint32_t>(codename)) );
 
-      builtin_feature_codename = itr->second.codename;
+      builtin_feature_codename = spec->codename;
    }
 
    void builtin_protocol_feature::reflector_init() {
@@ -436,19 +469,51 @@ host function call will trigger a transition to the Savanna consensus algorithm.
             return;
          }
       }
+      if( ultra::is_ultra_mode() ) {
+         for( const auto& p : ultra_builtin_protocol_feature_codenames ) {
+            if( builtin_feature_codename.compare( p.second.codename ) == 0 ) {
+               _codename = p.first;
+               return;
+            }
+         }
+      }
 
       EOS_THROW( protocol_feature_validation_exception,
                  "Unsupported builtin protocol feature codename: ${codename}",
                  ("codename", builtin_feature_codename) );
    }
 
+   static uint32_t to_ultra_protocol_feature_ordinal( builtin_protocol_feature_t codename ) {
+      switch( codename ) {
+         case builtin_protocol_feature_t::assert_code_name_what_message: return 13;
+         case builtin_protocol_feature_t::disable_deferred:              return 14;
+         case builtin_protocol_feature_t::bill_failed_transactions:      return 15;
+         case builtin_protocol_feature_t::action_return_value:           return 16;
+         case builtin_protocol_feature_t::blockchain_parameters:         return 17;
+         case builtin_protocol_feature_t::get_code_hash:                 return 19;
+         case builtin_protocol_feature_t::configurable_wasm_limits:      return 20;
+         case builtin_protocol_feature_t::crypto_primitives:             return 21;
+         case builtin_protocol_feature_t::get_block_num:                 return 22;
+         case builtin_protocol_feature_t::bls_primitives:                return 23;
+         case builtin_protocol_feature_t::disable_deferred_trxs_stage_1: return 24;
+         case builtin_protocol_feature_t::disable_deferred_trxs_stage_2: return 25;
+         case builtin_protocol_feature_t::separate_usage_billing:        return 26;
+         case builtin_protocol_feature_t::savanna:                       return 27;
+         default:                                                        return static_cast<uint32_t>(codename);
+      }
+   }
 
    digest_type builtin_protocol_feature::digest()const {
       digest_type::encoder enc;
       fc::raw::pack( enc, _type );
       fc::raw::pack( enc, description_digest  );
       fc::raw::pack( enc, dependencies );
-      fc::raw::pack( enc, _codename );
+      if( ultra::is_ultra_mode() ) {
+         uint32_t ultra_ord = to_ultra_protocol_feature_ordinal( _codename );
+         fc::raw::pack( enc, ultra_ord );
+      } else {
+         fc::raw::pack( enc, _codename );
+      }
 
       return enc.result();
    }
@@ -501,7 +566,8 @@ host function call will trigger a transition to the Savanna consensus algorithm.
 
    protocol_feature_set::protocol_feature_set()
    {
-      _recognized_builtin_protocol_features.reserve( builtin_protocol_feature_codenames.size() );
+      _recognized_builtin_protocol_features.reserve(
+         builtin_protocol_feature_codenames.size() + (ultra::is_ultra_mode() ? ultra_builtin_protocol_feature_codenames.size() : 0) );
    }
 
 
@@ -564,25 +630,25 @@ host function call will trigger a transition to the Savanna consensus algorithm.
       builtin_protocol_feature_t codename,
       const std::function<digest_type(builtin_protocol_feature_t dependency)>& handle_dependency
    ) {
-      auto itr = builtin_protocol_feature_codenames.find( codename );
+      const auto* spec = find_builtin_spec( codename );
 
-      EOS_ASSERT( itr != builtin_protocol_feature_codenames.end(), protocol_feature_validation_exception,
+      EOS_ASSERT( spec != nullptr, protocol_feature_validation_exception,
                   "Unsupported builtin_protocol_feature_t: ${codename}",
                   ("codename", static_cast<uint32_t>(codename)) );
 
       flat_set<digest_type> dependencies;
-      dependencies.reserve( itr->second.builtin_dependencies.size() );
+      dependencies.reserve( spec->builtin_dependencies.size() );
 
-      for( const auto& d : itr->second.builtin_dependencies ) {
+      for( const auto& d : spec->builtin_dependencies ) {
          dependencies.insert( handle_dependency( d ) );
       }
 
-      return {itr->first, itr->second.description_digest, std::move(dependencies), itr->second.subjective_restrictions};
+      return {codename, spec->description_digest, std::move(dependencies), spec->subjective_restrictions};
    }
 
    const protocol_feature& protocol_feature_set::add_feature( const builtin_protocol_feature& f ) {
-      auto builtin_itr = builtin_protocol_feature_codenames.find( f._codename );
-      EOS_ASSERT( builtin_itr != builtin_protocol_feature_codenames.end(), protocol_feature_validation_exception,
+      const auto* builtin_spec = find_builtin_spec( f._codename );
+      EOS_ASSERT( builtin_spec != nullptr, protocol_feature_validation_exception,
                   "Builtin protocol feature has unsupported builtin_protocol_feature_t: ${codename}",
                   ("codename", static_cast<uint32_t>( f._codename )) );
 
@@ -597,7 +663,7 @@ host function call will trigger a transition to the Savanna consensus algorithm.
 
       auto feature_digest = f.digest();
 
-      const auto& expected_builtin_dependencies = builtin_itr->second.builtin_dependencies;
+      const auto& expected_builtin_dependencies = builtin_spec->builtin_dependencies;
       flat_set<builtin_protocol_feature_t> satisfied_builtin_dependencies;
       satisfied_builtin_dependencies.reserve( expected_builtin_dependencies.size() );
 
@@ -629,12 +695,12 @@ host function call will trigger a transition to the Savanna consensus algorithm.
          vector<string> missing_builtins_with_names;
          missing_builtins_with_names.reserve( missing_builtins.size() );
          for( const auto& builtin_codename : missing_builtins ) {
-            auto itr = builtin_protocol_feature_codenames.find( builtin_codename );
-            EOS_ASSERT( itr != builtin_protocol_feature_codenames.end(),
+            const auto* spec = find_builtin_spec( builtin_codename );
+            EOS_ASSERT( spec != nullptr,
                         protocol_feature_exception,
                         "Unexpected error"
             );
-            missing_builtins_with_names.emplace_back( itr->second.codename );
+            missing_builtins_with_names.emplace_back( spec->codename );
          }
 
          EOS_THROW(  protocol_feature_validation_exception,
@@ -1075,6 +1141,14 @@ host function call will trigger a transition to the Savanna consensus algorithm.
          if( itr != found_builtin_protocol_features.end() ) continue;
 
          add_missing_builtins( p.first );
+      }
+      if( ultra::is_ultra_mode() ) {
+         for( const auto& p : ultra_builtin_protocol_feature_codenames ) {
+            auto itr = found_builtin_protocol_features.find( p.first );
+            if( itr != found_builtin_protocol_features.end() ) continue;
+
+            add_missing_builtins( p.first );
+         }
       }
 
       return pfs;

@@ -37,6 +37,23 @@ namespace eosio { namespace chain {
 
       EOS_ASSERT( 1 <= max_authority_depth, action_validate_exception,
                   "max authority depth should be at least 1" );
+
+      if( ultra::is_ultra_mode() ) {
+         double cpu_ratio = static_cast<double>(max_transaction_cpu_usage) / static_cast<double>(max_block_cpu_usage);
+         double net_ratio = static_cast<double>(max_transaction_net_usage) / static_cast<double>(max_block_net_usage);
+         EOS_ASSERT( std::fabs( cpu_ratio - net_ratio ) < 0.01, action_validate_exception,
+                     "The ratio of maximum transaction resource usage to maximum block resource usage must be equal for CPU and NET" );
+      }
+}
+
+void chain_config_v0::make_proportional_block_resources() {
+   double cpu_ratio = static_cast<double>(max_transaction_cpu_usage) / static_cast<double>(max_block_cpu_usage);
+   double net_ratio = static_cast<double>(max_transaction_net_usage) / static_cast<double>(max_block_net_usage);
+   if( cpu_ratio > net_ratio ) {
+      max_transaction_net_usage = static_cast<uint32_t>( static_cast<double>(max_block_net_usage) * cpu_ratio );
+   } else if( net_ratio > cpu_ratio ) {
+      max_transaction_cpu_usage = static_cast<uint32_t>( static_cast<double>(max_block_cpu_usage) * net_ratio );
+   }
 }
 
 void chain_config_v1::validate() const {
@@ -47,15 +64,12 @@ void chain_config_v1::validate() const {
 
 bool config_entry_validator::operator()(uint32_t id) const {
    bool allowed = true;
-   switch(id){
-      case chain_config_v1::max_action_return_value_size_id:
-      {
-         allowed = control.is_builtin_activated(builtin_protocol_feature_t::action_return_value);
-         if (!allowed){
-            wlog("action_return_value protocol feature is not active, max_action_return_value_size config is not allowed");
-         }
+   const uint32_t max_ret_id = chain_config_v1::max_action_return_value_size_id + (ultra::is_ultra_mode() ? 1u : 0u);
+   if( id == max_ret_id ) {
+      allowed = control.is_builtin_activated(builtin_protocol_feature_t::action_return_value);
+      if (!allowed){
+         wlog("action_return_value protocol feature is not active, max_action_return_value_size config is not allowed");
       }
-      break;
    }
 
    return allowed;

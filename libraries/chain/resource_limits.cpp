@@ -39,12 +39,20 @@ void elastic_limit_parameters::validate()const {
 
 
 void resource_limits_state_object::update_virtual_cpu_limit( const resource_limits_config_object& cfg ) {
+   if (ultra::is_ultra_mode()) {
+      virtual_cpu_limit = cfg.cpu_limit_parameters.max;
+      return;
+   }
    //idump((average_block_cpu_usage.average()));
    virtual_cpu_limit = update_elastic_limit(virtual_cpu_limit, average_block_cpu_usage.average(), cfg.cpu_limit_parameters);
    //idump((virtual_cpu_limit));
 }
 
 void resource_limits_state_object::update_virtual_net_limit( const resource_limits_config_object& cfg ) {
+   if (ultra::is_ultra_mode()) {
+      virtual_net_limit = cfg.net_limit_parameters.max;
+      return;
+   }
    virtual_net_limit = update_elastic_limit(virtual_net_limit, average_block_net_usage.average(), cfg.net_limit_parameters);
 }
 
@@ -156,7 +164,9 @@ void resource_limits_manager::add_transaction_usage(const flat_set<account_name>
       int64_t unused;
       int64_t net_weight;
       int64_t cpu_weight;
-      get_account_limits( a, unused, net_weight, cpu_weight );
+      if( !ultra::is_ultra_mode() ) {
+         get_account_limits( a, unused, net_weight, cpu_weight );
+      }
 
       _db.modify( usage, [&]( auto& bu ){
           bu.net_usage.add( net_usage, time_slot, config.account_net_usage_average_window );
@@ -167,44 +177,46 @@ void resource_limits_manager::add_transaction_usage(const flat_set<account_name>
          }
       });
 
-      if( cpu_weight >= 0 && state.total_cpu_weight > 0 ) {
-         uint128_t window_size = config.account_cpu_usage_average_window;
-         auto virtual_network_capacity_in_window = (uint128_t)state.virtual_cpu_limit * window_size;
-         auto cpu_used_in_window                 = ((uint128_t)usage.cpu_usage.value_ex * window_size) / (uint128_t)config::rate_limiting_precision;
+      if( !ultra::is_ultra_mode() ) {
+         if( cpu_weight >= 0 && state.total_cpu_weight > 0 ) {
+            uint128_t window_size = config.account_cpu_usage_average_window;
+            auto virtual_network_capacity_in_window = (uint128_t)state.virtual_cpu_limit * window_size;
+            auto cpu_used_in_window                 = ((uint128_t)usage.cpu_usage.value_ex * window_size) / (uint128_t)config::rate_limiting_precision;
 
-         uint128_t user_weight     = (uint128_t)cpu_weight;
-         uint128_t all_user_weight = state.total_cpu_weight;
+            uint128_t user_weight     = (uint128_t)cpu_weight;
+            uint128_t all_user_weight = state.total_cpu_weight;
 
-         auto max_user_use_in_window = (virtual_network_capacity_in_window * user_weight) / all_user_weight;
+            auto max_user_use_in_window = (virtual_network_capacity_in_window * user_weight) / all_user_weight;
 
-         EOS_ASSERT( cpu_used_in_window <= max_user_use_in_window,
-                     tx_cpu_usage_exceeded,
-                     "authorizing account '${n}' has insufficient objective cpu resources for this transaction,"
-                     " used in window ${cpu_used_in_window}us, allowed in window ${max_user_use_in_window}us",
-                     ("n", a)
-                     ("cpu_used_in_window",cpu_used_in_window)
-                     ("max_user_use_in_window",max_user_use_in_window) );
-      }
+            EOS_ASSERT( cpu_used_in_window <= max_user_use_in_window,
+                        tx_cpu_usage_exceeded,
+                        "authorizing account '${n}' has insufficient objective cpu resources for this transaction,"
+                        " used in window ${cpu_used_in_window}us, allowed in window ${max_user_use_in_window}us",
+                        ("n", a)
+                        ("cpu_used_in_window",cpu_used_in_window)
+                        ("max_user_use_in_window",max_user_use_in_window) );
+         }
 
-      if( net_weight >= 0 && state.total_net_weight > 0) {
+         if( net_weight >= 0 && state.total_net_weight > 0) {
 
-         uint128_t window_size = config.account_net_usage_average_window;
-         auto virtual_network_capacity_in_window = (uint128_t)state.virtual_net_limit * window_size;
-         auto net_used_in_window                 = ((uint128_t)usage.net_usage.value_ex * window_size) / (uint128_t)config::rate_limiting_precision;
+            uint128_t window_size = config.account_net_usage_average_window;
+            auto virtual_network_capacity_in_window = (uint128_t)state.virtual_net_limit * window_size;
+            auto net_used_in_window                 = ((uint128_t)usage.net_usage.value_ex * window_size) / (uint128_t)config::rate_limiting_precision;
 
-         uint128_t user_weight     = (uint128_t)net_weight;
-         uint128_t all_user_weight = state.total_net_weight;
+            uint128_t user_weight     = (uint128_t)net_weight;
+            uint128_t all_user_weight = state.total_net_weight;
 
-         auto max_user_use_in_window = (virtual_network_capacity_in_window * user_weight) / all_user_weight;
+            auto max_user_use_in_window = (virtual_network_capacity_in_window * user_weight) / all_user_weight;
 
-         EOS_ASSERT( net_used_in_window <= max_user_use_in_window,
-                     tx_net_usage_exceeded,
-                     "authorizing account '${n}' has insufficient net resources for this transaction,"
-                     " used in window ${net_used_in_window}, allowed in window ${max_user_use_in_window}",
-                     ("n", a)
-                     ("net_used_in_window",net_used_in_window)
-                     ("max_user_use_in_window",max_user_use_in_window) );
+            EOS_ASSERT( net_used_in_window <= max_user_use_in_window,
+                        tx_net_usage_exceeded,
+                        "authorizing account '${n}' has insufficient net resources for this transaction,"
+                        " used in window ${net_used_in_window}, allowed in window ${max_user_use_in_window}",
+                        ("n", a)
+                        ("net_used_in_window",net_used_in_window)
+                        ("max_user_use_in_window",max_user_use_in_window) );
 
+         }
       }
    }
 
@@ -432,6 +444,11 @@ uint64_t resource_limits_manager::get_block_net_limit() const {
    return config.net_limit_parameters.max - state.pending_net_usage;
 }
 
+int64_t resource_limits_manager::get_account_power_usage( const account_name& name ) const {
+   auto [arl, greylisted] = get_account_cpu_limit_ex(name);
+   return arl.used;
+}
+
 std::pair<int64_t, bool> resource_limits_manager::get_account_cpu_limit( const account_name& name, uint32_t greylist_limit ) const {
    auto [arl, greylisted] = get_account_cpu_limit_ex(name, greylist_limit);
    return {arl.available, greylisted};
@@ -492,6 +509,74 @@ resource_limits_manager::get_account_cpu_limit_ex( const account_name& name, uin
       }
    }
    return {arl, greylisted};
+}
+
+int64_t resource_limits_manager::get_account_ranking( const account_name& name, uint32_t current_time_slot, uint32_t greylist_recovery_period_blocks ) const {
+   const auto& state = _db.get<resource_limits_state_object>();
+   const auto& config = _db.get<resource_limits_config_object>();
+   uint64_t window_size = config.account_cpu_usage_average_window;
+   auto arl = get_account_recovered_cpu_limit(name, current_time_slot, greylist_recovery_period_blocks);
+   if (arl.max == -1) {
+      return std::numeric_limits<int64_t>::max();
+   }
+   if (config.tx_ranking_algorithm == 1) {
+      return arl.available;
+   }
+   int64_t max_val = (arl.max == 0) ? 1 : arl.max;
+   __int128_t virtual_cpu_capacity_in_window = (__int128_t)window_size * (__int128_t)state.virtual_cpu_limit;
+   __int128_t num = virtual_cpu_capacity_in_window * (__int128_t)(max_val - arl.used);
+   __int128_t rank = num / (__int128_t)max_val;
+   if (rank < std::numeric_limits<int64_t>::min()) return std::numeric_limits<int64_t>::min();
+   if (rank > std::numeric_limits<int64_t>::max()) return std::numeric_limits<int64_t>::max();
+   return static_cast<int64_t>(rank);
+}
+
+account_resource_limit resource_limits_manager::get_account_recovered_cpu_limit( const account_name& name, uint32_t current_time_slot, uint32_t greylist_recovery_period_blocks ) const {
+   const auto& state = _db.get<resource_limits_state_object>();
+   const auto& config = _db.get<resource_limits_config_object>();
+   auto usage = _db.get<resource_usage_object, by_owner>(name);
+
+   uint32_t window_size_u32 = config.account_cpu_usage_average_window;
+   if( current_time_slot > usage.cpu_usage.last_ordinal && (current_time_slot - usage.cpu_usage.last_ordinal) >= greylist_recovery_period_blocks ) {
+      usage.cpu_usage.add( 0, current_time_slot, window_size_u32 );
+   }
+
+   int64_t cpu_weight, x, y;
+   get_account_limits( name, x, y, cpu_weight );
+
+   if( cpu_weight < 0 || state.total_cpu_weight == 0 ) {
+      return { -1, -1, -1, block_timestamp_type(usage.cpu_usage.last_ordinal), -1 };
+   }
+
+   account_resource_limit arl;
+   uint128_t window_size = window_size_u32;
+   uint128_t virtual_cpu_capacity_in_window = (uint128_t)state.virtual_cpu_limit * window_size;
+   uint128_t user_weight = (uint128_t)cpu_weight;
+   uint128_t all_user_weight = (uint128_t)state.total_cpu_weight;
+
+   auto max_user_use_in_window = (virtual_cpu_capacity_in_window * user_weight) / all_user_weight;
+   auto cpu_used_in_window = impl::integer_divide_ceil((uint128_t)usage.cpu_usage.value_ex * window_size, (uint128_t)config::rate_limiting_precision);
+
+   if( max_user_use_in_window <= cpu_used_in_window )
+      arl.available = 0;
+   else
+      arl.available = impl::downgrade_cast<int64_t>(max_user_use_in_window - cpu_used_in_window);
+
+   arl.used = impl::downgrade_cast<int64_t>(cpu_used_in_window);
+   arl.max = impl::downgrade_cast<int64_t>(max_user_use_in_window);
+   arl.last_usage_update_time = block_timestamp_type(usage.cpu_usage.last_ordinal);
+   arl.current_used = arl.used;
+   return arl;
+}
+
+void resource_limits_manager::set_tx_ranking_algorithm( const uint32_t& algo ) const {
+   const auto& config = _db.get<resource_limits_config_object>();
+   if( config.tx_ranking_algorithm == algo )
+      return;
+   EOS_ASSERT( algo < 2, ultra_tx_queue_ranking_exception, "Unknown ranking algorithm specified" );
+   _db.modify( config, [&](resource_limits_config_object& c) {
+      c.tx_ranking_algorithm = algo;
+   });
 }
 
 std::pair<int64_t, bool> resource_limits_manager::get_account_net_limit( const account_name& name, uint32_t greylist_limit ) const {
@@ -556,3 +641,4 @@ resource_limits_manager::get_account_net_limit_ex( const account_name& name, uin
 }
 
 } } } /// eosio::chain::resource_limits
+

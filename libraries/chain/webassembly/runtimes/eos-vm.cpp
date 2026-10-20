@@ -356,6 +356,9 @@ REGISTER_HOST_FUNCTION(activate_feature, privileged_check);
 REGISTER_LEGACY_HOST_FUNCTION(preactivate_feature, privileged_check);
 REGISTER_HOST_FUNCTION(set_resource_limits, privileged_check);
 REGISTER_LEGACY_HOST_FUNCTION(get_resource_limits, privileged_check);
+REGISTER_LEGACY_HOST_FUNCTION(get_account_ram_usage, privileged_check);
+REGISTER_LEGACY_HOST_FUNCTION(get_account_power_usage, privileged_check);
+REGISTER_LEGACY_HOST_FUNCTION(set_tx_ranking_algorithm, privileged_check);
 REGISTER_HOST_FUNCTION(get_parameters_packed, privileged_check);
 REGISTER_HOST_FUNCTION(set_parameters_packed, privileged_check);
 REGISTER_HOST_FUNCTION(get_wasm_parameters_packed, privileged_check);
@@ -434,6 +437,7 @@ REGISTER_LEGACY_HOST_FUNCTION(get_active_producers);
 // crypto api
 REGISTER_LEGACY_CF_HOST_FUNCTION(assert_recover_key);
 REGISTER_LEGACY_CF_HOST_FUNCTION(recover_key);
+REGISTER_LEGACY_CF_HOST_FUNCTION(string_to_public_key);
 REGISTER_LEGACY_CF_HOST_FUNCTION(assert_sha256);
 REGISTER_LEGACY_CF_HOST_FUNCTION(assert_sha1);
 REGISTER_LEGACY_CF_HOST_FUNCTION(assert_sha512);
@@ -468,6 +472,7 @@ REGISTER_CF_HOST_FUNCTION(abort)
 REGISTER_LEGACY_CF_HOST_FUNCTION(eosio_assert)
 REGISTER_LEGACY_CF_HOST_FUNCTION(eosio_assert_message)
 REGISTER_CF_HOST_FUNCTION(eosio_assert_code)
+REGISTER_LEGACY_CF_HOST_FUNCTION(eosio_assert_code_name_what_message)
 REGISTER_CF_HOST_FUNCTION(eosio_exit)
 
 // action api

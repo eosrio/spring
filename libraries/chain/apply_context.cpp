@@ -10,6 +10,7 @@
 #include <eosio/chain/code_object.hpp>
 #include <eosio/chain/global_property_object.hpp>
 #include <eosio/chain/deep_mind.hpp>
+#include <eosio/chain/ultra_consensus.hpp>
 #include <boost/container/flat_set.hpp>
 
 using boost::container::flat_set;
@@ -41,13 +42,14 @@ static inline void print_debug(account_name receiver, const action_trace& ar) {
    }
 }
 
-apply_context::apply_context(controller& con, transaction_context& trx_ctx, uint32_t action_ordinal, uint32_t depth)
+apply_context::apply_context(controller& con, transaction_context& trx_ctx, uint32_t action_ordinal, uint32_t depth, bool is_predicate)
 :control(con)
 ,db(con.mutable_db())
 ,trx_context(trx_ctx)
 ,recurse_depth(depth)
 ,first_receiver_action_ordinal(action_ordinal)
 ,action_ordinal(action_ordinal)
+,is_predicate(is_predicate)
 ,idx64(*this)
 ,idx128(*this)
 ,idx256(*this)
@@ -253,7 +255,7 @@ void apply_context::get_code_hash(
 
 void apply_context::require_authorization( const account_name& account ) {
    for( uint32_t i=0; i < act->authorization.size(); i++ ) {
-     if( act->authorization[i].actor == account ) {
+     if( act->authorization[i].actor == account && (!ultra::is_ultra_mode() || act->authorization[i].permission != "payer"_n) ) {
         return;
      }
    }
@@ -262,13 +264,16 @@ void apply_context::require_authorization( const account_name& account ) {
 
 bool apply_context::has_authorization( const account_name& account )const {
    for( const auto& auth : act->authorization )
-     if( auth.actor == account )
+     if( auth.actor == account && (!ultra::is_ultra_mode() || auth.permission != "payer"_n) )
         return true;
   return false;
 }
 
 void apply_context::require_authorization(const account_name& account,
                                           const permission_name& permission) {
+  if( ultra::is_ultra_mode() && !is_predicate ) {
+     EOS_ASSERT( permission != "payer"_n, invalid_permission, "payer permission is not allowed" );
+  }
   for( uint32_t i=0; i < act->authorization.size(); i++ )
      if( act->authorization[i].actor == account ) {
         if( act->authorization[i].permission == permission ) {
@@ -336,9 +341,11 @@ void apply_context::execute_inline( action&& a ) {
       auto* actor = control.db().find<account_object, by_name>(auth.actor);
       EOS_ASSERT( actor != nullptr, action_validate_exception,
                   "inline action's authorizing actor ${account} does not exist", ("account", auth.actor) );
-      EOS_ASSERT( control.get_authorization_manager().find_permission(auth) != nullptr, action_validate_exception,
-                  "inline action's authorizations include a non-existent permission: ${permission}",
-                  ("permission", auth) );
+      if( !ultra::is_ultra_mode() || auth.permission != "payer"_n ) {
+         EOS_ASSERT( control.get_authorization_manager().find_permission(auth) != nullptr, action_validate_exception,
+                     "inline action's authorizations include a non-existent permission: ${permission}",
+                     ("permission", auth) );
+      }
       if( enforce_actor_whitelist_blacklist )
          actors.insert( auth.actor );
 
@@ -349,6 +356,9 @@ void apply_context::execute_inline( action&& a ) {
 
    if( enforce_actor_whitelist_blacklist ) {
       control.check_actor_list( actors );
+   }
+   if( ultra::is_ultra_mode() ) {
+      ultra::check_account_blacklist_greylist_ultra( control, actors );
    }
 
    // No need to check authorization if replaying irreversible blocks or contract is privileged

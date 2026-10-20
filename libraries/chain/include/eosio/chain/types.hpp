@@ -164,7 +164,7 @@ namespace eosio::chain {
       UNUSED_producer_votes_object_type,
       UNUSED_producer_schedule_object_type,
       UNUSED_proxy_vote_object_type,
-      UNUSED_scope_sequence_object_type,
+      account_free_actions_object_type,
       table_id_object_type,
       resource_limits_object_type,
       resource_usage_object_type,
@@ -397,6 +397,11 @@ namespace eosio::chain {
 
    // to configure whether a process should be done asynchronously or not
    enum class async_t { no, yes };
+
+   namespace ultra {
+      bool is_ultra_mode() noexcept;
+      void set_ultra_mode(bool enable) noexcept;
+   }
 
 }  // eosio::chain
 

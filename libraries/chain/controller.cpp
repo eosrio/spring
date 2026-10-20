@@ -34,6 +34,7 @@
 #include <eosio/chain/vote_message.hpp>
 #include <eosio/chain/vote_processor.hpp>
 #include <eosio/chain/peer_keys_db.hpp>
+#include <eosio/chain/ultra_consensus.hpp>
 
 #include <chainbase/chainbase.hpp>
 #include <eosio/vm/allocator.hpp>
@@ -64,7 +65,8 @@ using controller_index_set = index_set<
    generated_transaction_multi_index,
    table_id_multi_index,
    code_index,
-   database_header_multi_index
+   database_header_multi_index,
+   account_free_actions_index
 >;
 
 using contract_database_index_set = index_set<
@@ -998,6 +1000,7 @@ struct controller_impl {
    bool                            in_trx_requiring_checks = false; ///< if true, checks that are normally skipped on replay (e.g. auth checks) cannot be skipped
    std::optional<fc::microseconds> subjective_cpu_leeway;
    bool                            trusted_producer_light_validation = false;
+   bool                            deadline_exception_billable = false;
    uint32_t                        snapshot_head_block = 0;
    struct chain; // chain is a namespace so use an embedded type for the named_thread_pool tag
    named_thread_pool<chain>        thread_pool;
@@ -1368,6 +1371,7 @@ struct controller_impl {
       set_activation_handler<builtin_protocol_feature_t::bls_primitives>();
       set_activation_handler<builtin_protocol_feature_t::disable_deferred_trxs_stage_2>();
       set_activation_handler<builtin_protocol_feature_t::savanna>();
+      set_activation_handler<builtin_protocol_feature_t::assert_code_name_what_message>();
 
       irreversible_block.connect([this](const block_signal_params& t) {
          const auto& [ block, id] = t;
@@ -2271,6 +2275,10 @@ struct controller_impl {
       size_t ret = 0;
 
       controller_index_set::walk_indices([this, &ret](auto utils){
+         using value_t = typename decltype(utils)::index_t::value_type;
+         if (!ultra::is_ultra_mode() && std::is_same_v<value_t, account_free_actions_object>) {
+            return;
+         }
          ret += db.get_index<typename decltype(utils)::index_t>().size();
       });
       contract_database_index_set::walk_indices([this, &ret](auto utils) {
@@ -2299,6 +2307,10 @@ struct controller_impl {
 
          // skip the database_header as it is only relevant to in-memory database
          if (std::is_same<value_t, database_header_object>::value) {
+            return;
+         }
+
+         if (!ultra::is_ultra_mode() && std::is_same<value_t, account_free_actions_object>::value) {
             return;
          }
 
@@ -2423,6 +2435,10 @@ struct controller_impl {
 
          // skip the database_header as it is only relevant to in-memory database
          if (std::is_same_v<value_t, database_header_object>) {
+            return;
+         }
+
+         if (!ultra::is_ultra_mode() && std::is_same_v<value_t, account_free_actions_object>) {
             return;
          }
 
@@ -2601,9 +2617,13 @@ struct controller_impl {
          bs.block_id = chain_head.id();
       });
 
-      genesis.initial_configuration.validate();
-      db.create<global_property_object>([&genesis,&chain_id=this->chain_id](auto& gpo ){
-         gpo.configuration = genesis.initial_configuration;
+      chain_config_v0 initial_configuration = genesis.initial_configuration;
+      if( ultra::is_ultra_mode() ) {
+         initial_configuration.make_proportional_block_resources();
+      }
+      initial_configuration.validate();
+      db.create<global_property_object>([&initial_configuration,&chain_id=this->chain_id](auto& gpo ){
+         gpo.configuration = initial_configuration;
          // TODO: Update this when genesis protocol features are enabled.
          gpo.wasm_configuration = genesis_state::default_initial_wasm_configuration;
          gpo.chain_id = chain_id;
@@ -2613,6 +2633,13 @@ struct controller_impl {
          pso.num_supported_key_types = config::genesis_num_supported_key_types;
          for( const auto& i : genesis_intrinsics ) {
             add_intrinsic_to_whitelist( pso.whitelisted_intrinsics, i );
+         }
+         if( ultra::is_ultra_mode() ) {
+            add_intrinsic_to_whitelist( pso.whitelisted_intrinsics, "get_account_ram_usage", true );
+            add_intrinsic_to_whitelist( pso.whitelisted_intrinsics, "get_account_power_usage", true );
+            add_intrinsic_to_whitelist( pso.whitelisted_intrinsics, "set_tx_ranking_algorithm", true );
+            add_intrinsic_to_whitelist( pso.whitelisted_intrinsics, "string_to_public_key", true );
+            add_intrinsic_to_whitelist( pso.whitelisted_intrinsics, "eosio_assert_code_name_what_message", true );
          }
       });
 
@@ -3036,7 +3063,8 @@ struct controller_impl {
                                            fc::microseconds max_transaction_time,
                                            uint32_t billed_cpu_time_us,
                                            bool explicit_billed_cpu_time,
-                                           int64_t subjective_cpu_bill_us )
+                                           int64_t subjective_cpu_bill_us,
+                                           transaction_receipt_header::status_enum status = transaction_receipt_header::executed )
    {
       EOS_ASSERT(block_deadline != fc::time_point(), transaction_exception, "deadline cannot be uninitialized");
 
@@ -3062,7 +3090,7 @@ struct controller_impl {
          const signed_transaction& trn = trx->packed_trx()->get_signed_transaction();
          transaction_checktime_timer trx_timer(timer);
          transaction_context trx_context(self, *trx->packed_trx(), trx->id(), std::move(trx_timer),
-                                         bb.action_receipt_digests().store_which(), start, trx->get_trx_type());
+                                         bb.action_receipt_digests().store_which(), start, trx->get_trx_type(), status);
          if ((bool)subjective_cpu_leeway && is_speculative_block()) {
             trx_context.leeway = *subjective_cpu_leeway;
          }
@@ -3079,6 +3107,81 @@ struct controller_impl {
             trace->except = e;
             trace->except_ptr = std::current_exception();
             trace->elapsed = fc::time_point::now() - trx_context.start;
+
+            if( ultra::is_ultra_mode() && !trx->is_read_only() &&
+                self.is_builtin_activated( builtin_protocol_feature_t::bill_failed_transactions ) &&
+                self.is_failed_txn_billing_enabled() )
+            {
+               trx_context.undo();
+
+               uint32_t code = static_cast<uint32_t>( e.code() );
+               if constexpr ( std::is_same_v<std::decay_t<decltype(e)>, fc::exception> ) {
+                  if( dynamic_cast<const eosio_assert_code_name_what_message_exception*>(&e) ) {
+                     code = static_cast<uint32_t>( eosio_assert_code_exception::code_value );
+                  }
+               }
+
+               std::optional<transaction_receipt_header::status_enum> status_to_bill;
+               if( self.failure_is_billable_objective( code ) ) {
+                  status_to_bill = transaction_receipt_header::hard_fail;
+               } else if( code == static_cast<uint32_t>( apply_block_transaction_soft_failure::code_value ) ||
+                          self.failure_is_billable_subjective( code ) ) {
+                  status_to_bill = transaction_receipt_header::soft_fail;
+               }
+
+               if( status_to_bill ) {
+                  const bool force_undo = (status == transaction_receipt_header::soft_fail ||
+                                           status == transaction_receipt_header::hard_fail);
+                  if( !skip_db_sessions() || force_undo ) {
+                     trx_context.undo_session.emplace( db.start_undo_session( true ) );
+                  }
+                  try {
+                     if( !trx->implicit() ) {
+                        trx_context.record_transaction( trx->id(), trn.expiration );
+                     }
+
+                     trx_context.finalize_failed( trx->packed_trx()->get_unprunable_size(),
+                                                  trx->packed_trx()->get_prunable_size() );
+
+                     auto restore = make_block_restore_point( false );
+                     trx->billed_cpu_time_us = trx_context.billed_cpu_time_us;
+
+                     if( !trx->implicit() ) {
+                        trace->receipt = push_receipt( *trx->packed_trx(), *status_to_bill,
+                                                       trx_context.billed_cpu_time_us, trace->net_usage );
+                     } else {
+                        transaction_receipt_header r;
+                        r.status = *status_to_bill;
+                        r.cpu_usage_us = trx_context.billed_cpu_time_us;
+                        r.net_usage_words = trace->net_usage / 8;
+                        trace->receipt = r;
+                     }
+
+                     if( trx->is_transient() ) {
+                        trx_context.undo();
+                     } else if( read_mode != db_read_mode::SPECULATIVE &&
+                                pending->_block_status == controller::block_status::ephemeral ) {
+                        restore.cancel();
+                        trx_context.undo();
+                     } else {
+                        restore.cancel();
+                        trx_context.squash();
+                     }
+
+                     if( !trx->is_transient() ) {
+                        pending->_block_report.total_net_usage += trace->net_usage;
+                        pending->_block_report.total_cpu_usage_us += trace->receipt->cpu_usage_us;
+                        pending->_block_report.total_elapsed_time += trace->elapsed;
+                     }
+                  } catch( const fc::exception& bill_ex ) {
+                     trx_context.undo();
+                     trace->error_code = controller::convert_exception_to_error_code( bill_ex );
+                     trace->except = bill_ex;
+                     trace->except_ptr = std::current_exception();
+                     trace->elapsed = fc::time_point::now() - trx_context.start;
+                  }
+               }
+            }
          };
 
          try {
@@ -3103,6 +3206,10 @@ struct controller_impl {
                        trx->is_dry_run()
                );
                trx->declared_auths_satisfied = true;
+            }
+            if( ultra::is_ultra_mode() && status == transaction_receipt_header::soft_fail ) {
+               EOS_THROW( apply_block_transaction_soft_failure,
+                          "Failed to execute transaction during apply_block, transaction had soft_fail status in block receipt" );
             }
             trx_context.exec();
             trx_context.finalize(); // Automatically rounds up network and CPU usage in trace and bills payers if successful
@@ -3865,13 +3972,19 @@ struct controller_impl {
             const auto& trx_receipts = std::get<building_block>(pending->_block_stage).pending_trx_receipts();
             for( const auto& receipt : b->transactions ) {
                auto num_pending_receipts = trx_receipts.size();
+               const bool bill_failed_active = ultra::is_ultra_mode() &&
+                                               self.is_builtin_activated( builtin_protocol_feature_t::bill_failed_transactions ) &&
+                                               self.is_failed_txn_billing_enabled();
                if( std::holds_alternative<packed_transaction>(receipt.trx) ) {
                   const auto& trx_meta = (use_bsp_cached ? bsp->trxs_metas().at(packed_idx)
                                                          : (!!std::get<0>(trx_metas.at(packed_idx))
                                                                ? std::get<0>(trx_metas.at(packed_idx))
                                                                : std::get<1>(trx_metas.at(packed_idx)).get()));
+                  auto status_arg = bill_failed_active
+                                    ? static_cast<transaction_receipt_header::status_enum>(receipt.status)
+                                    : transaction_receipt_header::executed;
                   trace = push_transaction(trx_meta, fc::time_point::maximum(), fc::microseconds::maximum(),
-                                           receipt.cpu_usage_us, true, 0);
+                                           receipt.cpu_usage_us, true, 0, status_arg);
                   ++packed_idx;
                } else if( std::holds_alternative<transaction_id_type>(receipt.trx) ) {
                   trace = push_scheduled_transaction(std::get<transaction_id_type>(receipt.trx), fc::time_point::maximum(),
@@ -3881,8 +3994,11 @@ struct controller_impl {
                }
 
                bool transaction_failed   = trace && trace->except;
-               bool transaction_can_fail = receipt.status == transaction_receipt_header::hard_fail &&
-                                           std::holds_alternative<transaction_id_type>(receipt.trx);
+               bool transaction_can_fail = bill_failed_active
+                                           ? (receipt.status == transaction_receipt_header::hard_fail ||
+                                              receipt.status == transaction_receipt_header::soft_fail)
+                                           : (receipt.status == transaction_receipt_header::hard_fail &&
+                                              std::holds_alternative<transaction_id_type>(receipt.trx));
 
                if( transaction_failed && !transaction_can_fail) {
                   if (trace->except->code() == interrupt_exception::code_value) {
@@ -5434,10 +5550,11 @@ controller::accepted_block_result controller::accept_block( const block_id_type&
 transaction_trace_ptr controller::push_transaction( const transaction_metadata_ptr& trx,
                                                     fc::time_point block_deadline, fc::microseconds max_transaction_time,
                                                     uint32_t billed_cpu_time_us, bool explicit_billed_cpu_time,
-                                                    int64_t subjective_cpu_bill_us ) {
+                                                    int64_t subjective_cpu_bill_us,
+                                                    transaction_receipt_header::status_enum status ) {
    validate_db_available_size();
    EOS_ASSERT( trx && !trx->implicit() && !trx->scheduled(), transaction_type_exception, "Implicit/Scheduled transaction not allowed" );
-   return my->push_transaction(trx, block_deadline, max_transaction_time, billed_cpu_time_us, explicit_billed_cpu_time, subjective_cpu_bill_us );
+   return my->push_transaction(trx, block_deadline, max_transaction_time, billed_cpu_time_us, explicit_billed_cpu_time, subjective_cpu_bill_us, status );
 }
 
 transaction_trace_ptr controller::push_scheduled_transaction( const transaction_id_type& trxid,
@@ -6405,6 +6522,57 @@ void controller_impl::on_activation<builtin_protocol_feature_t::savanna>() {
    } );
 }
 
+template<>
+void controller_impl::on_activation<builtin_protocol_feature_t::assert_code_name_what_message>() {
+   db.modify( db.get<protocol_state_object>(), [&]( auto& ps ) {
+      add_intrinsic_to_whitelist( ps.whitelisted_intrinsics, "eosio_assert_code_name_what_message", true );
+   } );
+}
+
 /// End of protocol feature activation handlers
 
+std::optional<controller::billing_cfg> controller::get_failed_txn_billing_cfg()const {
+   if( !ultra::is_ultra_mode() ) return std::nullopt;
+   const auto* t_id = db().find<table_id_object, by_code_scope_table>(
+      boost::make_tuple( eosio::chain::config::system_account_name, eosio::chain::config::system_account_name, "billing.cfg"_n ) );
+   if( !t_id ) return std::nullopt;
+
+   const auto& idx = db().get_index<key_value_index, by_scope_primary>();
+   auto itr = idx.find( boost::make_tuple( t_id->id, "billing.cfg"_n.to_uint64_t() ) );
+   if( itr == idx.end() ) return std::nullopt;
+
+   billing_cfg cfg;
+   fc::datastream<const char*> ds( itr->value.data(), itr->value.size() );
+   fc::raw::unpack( ds, cfg );
+   return cfg;
+}
+
+bool controller::is_failed_txn_billing_enabled()const {
+   auto cfg = get_failed_txn_billing_cfg();
+   return cfg.has_value() && cfg->on;
+}
+
+bool controller::failure_is_billable_objective( uint32_t code )const {
+   auto cfg = get_failed_txn_billing_cfg();
+   if( !cfg || !cfg->on ) return false;
+   return std::find( cfg->hard_failure_codes.begin(), cfg->hard_failure_codes.end(), code ) != cfg->hard_failure_codes.end();
+}
+
+bool controller::failure_is_billable_subjective( uint32_t code )const {
+   auto cfg = get_failed_txn_billing_cfg();
+   if( !cfg || !cfg->on ) return false;
+   if( std::find( cfg->soft_failure_codes.begin(), cfg->soft_failure_codes.end(), code ) == cfg->soft_failure_codes.end() ) {
+      return false;
+   }
+   if( code == static_cast<uint32_t>( deadline_exception::code_value ) ) {
+      return my->deadline_exception_billable;
+   }
+   return true;
+}
+
+void controller::set_deadline_exception_billable( bool val ) {
+   my->deadline_exception_billable = val;
+}
+
 } /// eosio::chain
+

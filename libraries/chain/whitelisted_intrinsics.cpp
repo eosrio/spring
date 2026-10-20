@@ -48,10 +48,14 @@ namespace eosio { namespace chain {
    }
 
 
-   void add_intrinsic_to_whitelist( whitelisted_intrinsics_type& whitelisted_intrinsics, std::string_view name )
+   void add_intrinsic_to_whitelist( whitelisted_intrinsics_type& whitelisted_intrinsics, std::string_view name, bool ignore_if_exists )
    {
       uint64_t h = static_cast<uint64_t>( std::hash<std::string_view>{}( name ) );
       auto itr = find_intrinsic( whitelisted_intrinsics, h, name );
+      if( ignore_if_exists && itr != whitelisted_intrinsics.end() ) {
+         wlog( "'${name}' already exists in the whitelist", ("name", std::string(name)) );
+         return;
+      }
       EOS_ASSERT( itr == whitelisted_intrinsics.end(), database_exception,
                   "cannot add intrinsic '${name}' since it already exists in the whitelist",
                   ("name", std::string(name))

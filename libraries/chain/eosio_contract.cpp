@@ -20,6 +20,7 @@
 
 #include <eosio/chain/authorization_manager.hpp>
 #include <eosio/chain/resource_limits.hpp>
+#include <eosio/chain/ultra_consensus.hpp>
 
 namespace eosio { namespace chain {
 
@@ -114,16 +115,50 @@ void apply_eosio_newaccount(apply_context& context) {
 
    context.control.get_mutable_resource_limits_manager().initialize_account(create.name, context.trx_context.is_transient());
 
-   int64_t ram_delta = config::overhead_per_account_ram_bytes;
-   ram_delta += 2*config::billable_size_v<permission_object>;
-   ram_delta += owner_permission.auth.get_billable_size();
-   ram_delta += active_permission.auth.get_billable_size();
-
    if (auto dm_logger = context.control.get_deep_mind_logger(context.trx_context.is_transient())) {
       dm_logger->on_ram_trace(RAM_EVENT_ID("${name}", ("name", create.name)), "account", "add", "newaccount");
    }
 
-   context.add_ram_usage(create.name, ram_delta);
+   if( ultra::is_ultra_mode() ) {
+      authority_diff diff;
+      diff.fill_new( owner_permission.auth );
+      diff.fill_new( active_permission.auth );
+
+      const account_free_actions_object* free_actions_obj = nullptr;
+      free_actions_tier_limits tier_limits;
+      bool is_eligible = false;
+      name ram_sponsor;
+      ultra::get_newaccount_sponsored_system_default_states( db, create.name, free_actions_obj, tier_limits, is_eligible, ram_sponsor );
+
+      int64_t perm_ram_delta = 2 * config::billable_size_v<permission_object>
+                             + owner_permission.auth.get_billable_size()
+                             + active_permission.auth.get_billable_size();
+      if( free_actions_obj != nullptr ) {
+         int64_t user_ram_delta = 0;
+         int64_t ultra_ram_delta = 0;
+         context.add_ram_usage( create.creator, config::overhead_per_account_ram_bytes );
+         db.modify( *free_actions_obj, [&]( auto& a ) {
+            ultra::do_permission_payment_assignment( a, tier_limits, diff, is_eligible, user_ram_delta, ultra_ram_delta );
+         });
+         EOS_ASSERT( user_ram_delta + ultra_ram_delta == perm_ram_delta, action_validate_exception, "RAM delta mismatch in newaccount" );
+         if( user_ram_delta != 0 ) {
+            context.add_ram_usage( create.name, user_ram_delta );
+         }
+         if( ultra_ram_delta != 0 ) {
+            context.add_ram_usage( ram_sponsor, ultra_ram_delta );
+         }
+      } else {
+         context.add_ram_usage( create.creator, config::overhead_per_account_ram_bytes );
+         context.add_ram_usage( create.name, perm_ram_delta );
+      }
+   } else {
+      int64_t ram_delta = config::overhead_per_account_ram_bytes;
+      ram_delta += 2*config::billable_size_v<permission_object>;
+      ram_delta += owner_permission.auth.get_billable_size();
+      ram_delta += active_permission.auth.get_billable_size();
+
+      context.add_ram_usage(create.name, ram_delta);
+   }
 
 } FC_CAPTURE_AND_RETHROW( (create) ) }
 
@@ -132,6 +167,9 @@ void apply_eosio_setcode(apply_context& context) {
    auto& db = context.db;
    auto  act = context.get_action().data_as<setcode>();
    context.require_authorization(act.account);
+   if( ultra::is_ultra_mode() ) {
+      ultra::validate_kyc_condition( act.account, db );
+   }
 
    EOS_ASSERT( act.vmtype == 0, invalid_contract_vm_type, "code should be 0" );
    EOS_ASSERT( act.vmversion == 0, invalid_contract_vm_version, "version should be 0" );
@@ -218,6 +256,9 @@ void apply_eosio_setabi(apply_context& context) {
    auto  act = context.get_action().data_as<setabi>();
 
    context.require_authorization(act.account);
+   if( ultra::is_ultra_mode() ) {
+      ultra::validate_kyc_condition( act.account, db );
+   }
 
    const auto& account = db.get<account_object,by_name>(act.account);
 
@@ -295,32 +336,86 @@ void apply_eosio_updateauth(apply_context& context) {
       parent_id = parent.id;
    }
 
-   if( permission ) {
-      EOS_ASSERT(parent_id == permission->parent, action_validate_exception,
-                 "Changing parent authority is not currently supported");
+   if( ultra::is_ultra_mode() ) {
+      authority_diff diff;
+      int64_t ram_delta = 0;
+      if( permission ) {
+         EOS_ASSERT(parent_id == permission->parent, action_validate_exception,
+                    "Changing parent authority is not currently supported");
 
+         int64_t old_size = (int64_t)(config::billable_size_v<permission_object> + permission->auth.get_billable_size());
+         shared_authority old_auth = permission->auth;
 
-      int64_t old_size = (int64_t)(config::billable_size_v<permission_object> + permission->auth.get_billable_size());
+         authorization.modify_permission( *permission, update.auth, context.trx_context.is_transient() );
 
-      authorization.modify_permission( *permission, update.auth, context.trx_context.is_transient() );
+         int64_t new_size = (int64_t)(config::billable_size_v<permission_object> + permission->auth.get_billable_size());
+         diff.fill_changed( permission->auth, old_auth );
 
-      int64_t new_size = (int64_t)(config::billable_size_v<permission_object> + permission->auth.get_billable_size());
+         if (auto dm_logger = context.control.get_deep_mind_logger(context.trx_context.is_transient())) {
+            dm_logger->on_ram_trace(RAM_EVENT_ID("${id}", ("id", permission->id)), "auth", "update", "updateauth_update");
+         }
+         ram_delta = new_size - old_size;
+      } else {
+         const auto& p = authorization.create_permission( update.account, update.permission, parent_id, update.auth, context.trx_context.is_transient() );
 
-      if (auto dm_logger = context.control.get_deep_mind_logger(context.trx_context.is_transient())) {
-         dm_logger->on_ram_trace(RAM_EVENT_ID("${id}", ("id", permission->id)), "auth", "update", "updateauth_update");
+         int64_t new_size = (int64_t)(config::billable_size_v<permission_object> + p.auth.get_billable_size());
+         diff.fill_new( p.auth );
+
+         if (auto dm_logger = context.control.get_deep_mind_logger(context.trx_context.is_transient())) {
+            dm_logger->on_ram_trace(RAM_EVENT_ID("${id}", ("id", p.id)), "auth", "add", "updateauth_create");
+         }
+         ram_delta = new_size;
       }
 
-      context.add_ram_usage( permission->owner, new_size - old_size );
+      const account_free_actions_object* free_actions_obj = nullptr;
+      free_actions_tier_limits tier_limits;
+      bool is_eligible = false;
+      name ram_sponsor;
+      ultra::get_sponsored_system_states( db, update.account, free_actions_obj, tier_limits, is_eligible, ram_sponsor );
+      if( free_actions_obj != nullptr ) {
+         int64_t user_ram_delta = 0;
+         int64_t ultra_ram_delta = 0;
+         db.modify( *free_actions_obj, [&]( auto& a ) {
+            ultra::do_permission_payment_assignment( a, tier_limits, diff, is_eligible, user_ram_delta, ultra_ram_delta );
+         });
+         EOS_ASSERT( user_ram_delta + ultra_ram_delta == ram_delta, action_validate_exception, "RAM delta mismatch in updateauth" );
+         if( user_ram_delta != 0 ) {
+            context.add_ram_usage( update.account, user_ram_delta );
+         }
+         if( ultra_ram_delta != 0 ) {
+            context.add_ram_usage( ram_sponsor, ultra_ram_delta );
+         }
+      } else {
+         context.add_ram_usage( update.account, ram_delta );
+      }
    } else {
-      const auto& p = authorization.create_permission( update.account, update.permission, parent_id, update.auth, context.trx_context.is_transient() );
+      if( permission ) {
+         EOS_ASSERT(parent_id == permission->parent, action_validate_exception,
+                    "Changing parent authority is not currently supported");
 
-      int64_t new_size = (int64_t)(config::billable_size_v<permission_object> + p.auth.get_billable_size());
 
-      if (auto dm_logger = context.control.get_deep_mind_logger(context.trx_context.is_transient())) {
-         dm_logger->on_ram_trace(RAM_EVENT_ID("${id}", ("id", p.id)), "auth", "add", "updateauth_create");
+         int64_t old_size = (int64_t)(config::billable_size_v<permission_object> + permission->auth.get_billable_size());
+
+         authorization.modify_permission( *permission, update.auth, context.trx_context.is_transient() );
+
+         int64_t new_size = (int64_t)(config::billable_size_v<permission_object> + permission->auth.get_billable_size());
+
+         if (auto dm_logger = context.control.get_deep_mind_logger(context.trx_context.is_transient())) {
+            dm_logger->on_ram_trace(RAM_EVENT_ID("${id}", ("id", permission->id)), "auth", "update", "updateauth_update");
+         }
+
+         context.add_ram_usage( permission->owner, new_size - old_size );
+      } else {
+         const auto& p = authorization.create_permission( update.account, update.permission, parent_id, update.auth, context.trx_context.is_transient() );
+
+         int64_t new_size = (int64_t)(config::billable_size_v<permission_object> + p.auth.get_billable_size());
+
+         if (auto dm_logger = context.control.get_deep_mind_logger(context.trx_context.is_transient())) {
+            dm_logger->on_ram_trace(RAM_EVENT_ID("${id}", ("id", p.id)), "auth", "add", "updateauth_create");
+         }
+
+         context.add_ram_usage( update.account, new_size );
       }
-
-      context.add_ram_usage( update.account, new_size );
    }
 }
 
@@ -355,9 +450,38 @@ void apply_eosio_deleteauth(apply_context& context) {
       dm_logger->on_ram_trace(RAM_EVENT_ID("${id}", ("id", permission.id)), "auth", "remove", "deleteauth");
    }
 
-   authorization.remove_permission( permission, context.trx_context.is_transient() );
+   if( ultra::is_ultra_mode() ) {
+      authority_diff diff;
+      diff.fill_removed( permission.auth );
 
-   context.add_ram_usage( remove.account, -old_size );
+      authorization.remove_permission( permission, context.trx_context.is_transient() );
+
+      const account_free_actions_object* free_actions_obj = nullptr;
+      free_actions_tier_limits tier_limits;
+      bool is_eligible = false;
+      name ram_sponsor;
+      ultra::get_sponsored_system_states( db, remove.account, free_actions_obj, tier_limits, is_eligible, ram_sponsor );
+      if( free_actions_obj != nullptr ) {
+         int64_t user_ram_delta = 0;
+         int64_t ultra_ram_delta = 0;
+         db.modify( *free_actions_obj, [&]( auto& a ) {
+            ultra::do_permission_payment_assignment( a, tier_limits, diff, is_eligible, user_ram_delta, ultra_ram_delta );
+         });
+         EOS_ASSERT( user_ram_delta + ultra_ram_delta == -old_size, action_validate_exception, "RAM delta mismatch in deleteauth" );
+         if( user_ram_delta != 0 ) {
+            context.add_ram_usage( remove.account, user_ram_delta );
+         }
+         if( ultra_ram_delta != 0 ) {
+            context.add_ram_usage( ram_sponsor, ultra_ram_delta );
+         }
+      } else {
+         context.add_ram_usage( remove.account, -old_size );
+      }
+   } else {
+      authorization.remove_permission( permission, context.trx_context.is_transient() );
+
+      context.add_ram_usage( remove.account, -old_size );
+   }
 
 }
 
@@ -414,10 +538,37 @@ void apply_eosio_linkauth(apply_context& context) {
             dm_logger->on_ram_trace(RAM_EVENT_ID("${id}", ("id", l.id)), "auth_link", "add", "linkauth");
          }
 
-         context.add_ram_usage(
-            l.account,
-            (int64_t)(config::billable_size_v<permission_link_object>)
-         );
+         if( ultra::is_ultra_mode() ) {
+            const account_free_actions_object* free_actions_obj = nullptr;
+            free_actions_tier_limits tier_limits;
+            bool is_eligible = false;
+            name ram_sponsor;
+            ultra::get_sponsored_system_states( db, requirement.account, free_actions_obj, tier_limits, is_eligible, ram_sponsor );
+            int64_t link_size = (int64_t)(config::billable_size_v<permission_link_object>);
+            if( free_actions_obj != nullptr ) {
+               int64_t user_ram_delta = 0;
+               int64_t ultra_ram_delta = 0;
+               db.modify( *free_actions_obj, [&]( auto& a ) {
+                  account_free_actions_object::assign_single( false, config::billable_size_v<permission_link_object>,
+                                                              tier_limits.max_free_permission_link_objects, is_eligible,
+                                                              a.permission_link_object, user_ram_delta, ultra_ram_delta );
+               });
+               EOS_ASSERT( user_ram_delta + ultra_ram_delta == link_size, action_validate_exception, "RAM delta mismatch in linkauth" );
+               if( user_ram_delta != 0 ) {
+                  context.add_ram_usage( requirement.account, user_ram_delta );
+               }
+               if( ultra_ram_delta != 0 ) {
+                  context.add_ram_usage( ram_sponsor, ultra_ram_delta );
+               }
+            } else {
+               context.add_ram_usage( requirement.account, link_size );
+            }
+         } else {
+            context.add_ram_usage(
+               l.account,
+               (int64_t)(config::billable_size_v<permission_link_object>)
+            );
+         }
       }
 
   } FC_CAPTURE_AND_RETHROW((requirement))
@@ -441,10 +592,37 @@ void apply_eosio_unlinkauth(apply_context& context) {
       dm_logger->on_ram_trace(RAM_EVENT_ID("${id}", ("id", link->id)), "auth_link", "remove", "unlinkauth");
    }
 
-   context.add_ram_usage(
-      link->account,
-      -(int64_t)(config::billable_size_v<permission_link_object>)
-   );
+   if( ultra::is_ultra_mode() ) {
+      const account_free_actions_object* free_actions_obj = nullptr;
+      free_actions_tier_limits tier_limits;
+      bool is_eligible = false;
+      name ram_sponsor;
+      ultra::get_sponsored_system_states( db, unlink.account, free_actions_obj, tier_limits, is_eligible, ram_sponsor );
+      int64_t link_size = (int64_t)(config::billable_size_v<permission_link_object>);
+      if( free_actions_obj != nullptr ) {
+         int64_t user_ram_delta = 0;
+         int64_t ultra_ram_delta = 0;
+         db.modify( *free_actions_obj, [&]( auto& a ) {
+            account_free_actions_object::assign_single( true, config::billable_size_v<permission_link_object>,
+                                                        tier_limits.max_free_permission_link_objects, is_eligible,
+                                                        a.permission_link_object, user_ram_delta, ultra_ram_delta );
+         });
+         EOS_ASSERT( user_ram_delta + ultra_ram_delta == -link_size, action_validate_exception, "RAM delta mismatch in unlinkauth" );
+         if( user_ram_delta != 0 ) {
+            context.add_ram_usage( unlink.account, user_ram_delta );
+         }
+         if( ultra_ram_delta != 0 ) {
+            context.add_ram_usage( ram_sponsor, ultra_ram_delta );
+         }
+      } else {
+         context.add_ram_usage( unlink.account, -link_size );
+      }
+   } else {
+      context.add_ram_usage(
+         link->account,
+         -(int64_t)(config::billable_size_v<permission_link_object>)
+      );
+   }
 
    db.remove(*link);
 }

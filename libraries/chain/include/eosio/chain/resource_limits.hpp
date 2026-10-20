@@ -113,6 +113,11 @@ namespace eosio { namespace chain {
 
          int64_t get_account_ram_usage( const account_name& name ) const;
 
+         int64_t get_account_power_usage( const account_name& name ) const;
+         int64_t get_account_ranking( const account_name& name, uint32_t current_time_slot, uint32_t greylist_recovery_period_blocks ) const;
+         account_resource_limit get_account_recovered_cpu_limit( const account_name& name, uint32_t current_time_slot, uint32_t greylist_recovery_period_blocks ) const;
+         void set_tx_ranking_algorithm( const uint32_t& algo ) const;
+
       private:
          chainbase::database&         _db;
          std::function<deep_mind_handler*(bool is_trx_transient)> _get_deep_mind_logger;

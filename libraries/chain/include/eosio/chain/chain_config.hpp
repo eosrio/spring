@@ -49,6 +49,7 @@ struct chain_config_v0 {
    uint32_t   target_block_cpu_usage_pct;          ///< the target percent (1% == 100, 100%= 10,000) of maximum cpu usage; exceeding this triggers congestion handling
    uint32_t   max_transaction_cpu_usage;           ///< the maximum billable cpu usage (in microseconds) that the chain will allow regardless of account limits
    uint32_t   min_transaction_cpu_usage;           ///< the minimum billable cpu usage (in microseconds) that the chain requires
+   uint8_t    ultra_veto_enabled = 1;
 
    uint32_t   max_transaction_lifetime;            ///< the maximum number of seconds that an input transaction's expiration can be ahead of the time of the block in which it is first included
    uint32_t   deferred_trx_expiration_window;      ///< the number of seconds after the time a deferred transaction can first execute until it expires
@@ -58,6 +59,7 @@ struct chain_config_v0 {
    uint16_t   max_authority_depth;                 ///< recursion depth limit for checking if an authority is satisfied
 
    void validate()const;
+   void make_proportional_block_resources();
 
    inline const chain_config_v0& v0() const {
       return *this;
@@ -105,7 +107,8 @@ struct chain_config_v0 {
                            rhs.max_inline_action_size,
                            rhs.max_inline_action_depth,
                            rhs.max_authority_depth
-                        );
+                        )
+               && (!ultra::is_ultra_mode() || lhs.ultra_veto_enabled == rhs.ultra_veto_enabled);
    };
 
    friend inline bool operator !=( const chain_config_v0& lhs, const chain_config_v0& rhs ) { return !(lhs == rhs); }
@@ -198,18 +201,60 @@ using config_range = data_range<chain_config, config_entry_validator>;
 
 } } // namespace eosio::chain
 
-FC_REFLECT(eosio::chain::chain_config_v0,
-           (max_block_net_usage)(target_block_net_usage_pct)
-           (max_transaction_net_usage)(base_per_transaction_net_usage)(net_usage_leeway)
-           (context_free_discount_net_usage_num)(context_free_discount_net_usage_den)
+namespace fc {
+   template<> struct get_typename<eosio::chain::chain_config_v0> { static const char* name() { return "eosio::chain::chain_config_v0"; } };
+   template<> struct reflector<eosio::chain::chain_config_v0> {
+      typedef eosio::chain::chain_config_v0 type;
+      typedef fc::true_type  is_defined;
+      typedef fc::false_type is_enum;
 
-           (max_block_cpu_usage)(target_block_cpu_usage_pct)
-           (max_transaction_cpu_usage)(min_transaction_cpu_usage)
+      template<typename Visitor>
+      static auto init_imp(Visitor&& v, int) -> decltype(std::forward<Visitor>(v).reflector_init(), void()) {
+         std::forward<Visitor>(v).reflector_init();
+      }
+      template<typename Visitor>
+      static auto init_imp(Visitor&& v, long) -> decltype(v, void()) {}
+      template<typename Visitor>
+      static auto init(Visitor&& v) -> decltype(init_imp(std::forward<Visitor>(v), 0), void()) {
+         init_imp(std::forward<Visitor>(v), 0);
+      }
 
-           (max_transaction_lifetime)(deferred_trx_expiration_window)(max_transaction_delay)
-           (max_inline_action_size)(max_inline_action_depth)(max_authority_depth)
+      enum member_count_enum {
+         local_member_count = 17,
+         total_member_count = 17
+      };
 
-)
+      template<typename Visitor>
+      static inline void visit_base( Visitor&& v ) {
+         FC_REFLECT_VISIT_MEMBER( 0, v, max_block_net_usage )
+         FC_REFLECT_VISIT_MEMBER( 0, v, target_block_net_usage_pct )
+         FC_REFLECT_VISIT_MEMBER( 0, v, max_transaction_net_usage )
+         FC_REFLECT_VISIT_MEMBER( 0, v, base_per_transaction_net_usage )
+         FC_REFLECT_VISIT_MEMBER( 0, v, net_usage_leeway )
+         FC_REFLECT_VISIT_MEMBER( 0, v, context_free_discount_net_usage_num )
+         FC_REFLECT_VISIT_MEMBER( 0, v, context_free_discount_net_usage_den )
+         FC_REFLECT_VISIT_MEMBER( 0, v, max_block_cpu_usage )
+         FC_REFLECT_VISIT_MEMBER( 0, v, target_block_cpu_usage_pct )
+         FC_REFLECT_VISIT_MEMBER( 0, v, max_transaction_cpu_usage )
+         FC_REFLECT_VISIT_MEMBER( 0, v, min_transaction_cpu_usage )
+         if( eosio::chain::ultra::is_ultra_mode() ) {
+            FC_REFLECT_VISIT_MEMBER( 0, v, ultra_veto_enabled )
+         }
+         FC_REFLECT_VISIT_MEMBER( 0, v, max_transaction_lifetime )
+         FC_REFLECT_VISIT_MEMBER( 0, v, deferred_trx_expiration_window )
+         FC_REFLECT_VISIT_MEMBER( 0, v, max_transaction_delay )
+         FC_REFLECT_VISIT_MEMBER( 0, v, max_inline_action_size )
+         FC_REFLECT_VISIT_MEMBER( 0, v, max_inline_action_depth )
+         FC_REFLECT_VISIT_MEMBER( 0, v, max_authority_depth )
+      }
+
+      template<typename Visitor>
+      static inline void visit( Visitor&& v ) {
+         visit_base( v );
+         init( std::forward<Visitor>(v) );
+      }
+   };
+}
 
 FC_REFLECT_DERIVED(eosio::chain::chain_config_v1, (eosio::chain::chain_config_v0), 
            (max_action_return_value_size)
@@ -231,8 +276,18 @@ inline DataStream &operator<<(DataStream &s, const eosio::chain::data_entry<eosi
    //initial requirements were to skip packing field if it is not activated.
    //this approach allows to spam this function with big buffer so changing this behavior
    EOS_ASSERT(entry.is_allowed(), unsupported_feature, "config id ${id} is no allowed", ("id", entry.id));
-   
-   switch (entry.id){
+
+   uint32_t effective_id = entry.id;
+   if( ultra::is_ultra_mode() ) {
+      if( entry.id == chain_config_v0::max_transaction_lifetime_id ) {
+         fc::raw::pack(s, entry.config.ultra_veto_enabled);
+         return s;
+      } else if( entry.id > chain_config_v0::max_transaction_lifetime_id ) {
+         effective_id = entry.id - 1;
+      }
+   }
+
+   switch (effective_id){
       case chain_config_v0::max_block_net_usage_id:
       fc::raw::pack(s, entry.config.max_block_net_usage);
       break;
@@ -309,12 +364,11 @@ inline DataStream &operator<<(DataStream &s, const eosio::chain::data_entry<eosi
    //the entry MUST behave the same as the new version of nodeos that does.
    //Skipping known but unactivated entries violates this.
    EOS_ASSERT(entry.is_allowed(), unsupported_feature, "config id ${id} is no allowed", ("id", entry.id));
-   
-   switch (entry.id){
-      case chain_config_v1::max_action_return_value_size_id:
+
+   const uint32_t max_ret_id = chain_config_v1::max_action_return_value_size_id + (ultra::is_ultra_mode() ? 1u : 0u);
+   if (entry.id == max_ret_id) {
       fc::raw::pack(s, entry.config.max_action_return_value_size);
-      break;
-      default:
+   } else {
       data_entry<chain_config_v0, config_entry_validator> base_entry(entry);
       fc::raw::pack(s, base_entry);
    }
@@ -335,7 +389,17 @@ inline DataStream &operator>>(DataStream &s, eosio::chain::data_entry<eosio::cha
 
    EOS_ASSERT(entry.is_allowed(), eosio::chain::unsupported_feature, "config id ${id} is no allowed", ("id", entry.id));
 
-   switch (entry.id){
+   uint32_t effective_id = entry.id;
+   if( ultra::is_ultra_mode() ) {
+      if( entry.id == chain_config_v0::max_transaction_lifetime_id ) {
+         fc::raw::unpack(s, entry.config.ultra_veto_enabled);
+         return s;
+      } else if( entry.id > chain_config_v0::max_transaction_lifetime_id ) {
+         effective_id = entry.id - 1;
+      }
+   }
+
+   switch (effective_id){
       case chain_config_v0::max_block_net_usage_id:
       fc::raw::unpack(s, entry.config.max_block_net_usage);
       break;
@@ -407,11 +471,10 @@ inline DataStream &operator>>(DataStream &s, eosio::chain::data_entry<eosio::cha
 
    EOS_ASSERT(entry.is_allowed(), unsupported_feature, "config id ${id} is no allowed", ("id", entry.id));
 
-   switch (entry.id){
-      case chain_config_v1::max_action_return_value_size_id:
+   const uint32_t max_ret_id = chain_config_v1::max_action_return_value_size_id + (ultra::is_ultra_mode() ? 1u : 0u);
+   if (entry.id == max_ret_id) {
       fc::raw::unpack(s, entry.config.max_action_return_value_size);
-      break;
-      default:
+   } else {
       eosio::chain::data_entry<chain_config_v0, config_entry_validator> base_entry(entry);
       fc::raw::unpack(s, base_entry);
    }
@@ -434,7 +497,8 @@ inline DataStream& operator<<( DataStream& s, const eosio::chain::data_range<T, 
    fc::raw::pack(s, size);
 
    //vector here serves as hash map where key is always an index
-   std::vector<bool> visited(T::PARAMS_COUNT, false);
+   const size_t params_count = T::PARAMS_COUNT + (ultra::is_ultra_mode() ? 1u : 0u);
+   std::vector<bool> visited(params_count, false);
    for (auto uid : selection.ids){
       uint32_t id = uid;
       EOS_ASSERT(id < visited.size(), config_parse_error, "provided id ${id} should be less than ${size}", ("id", id)("size", visited.size()));
@@ -463,7 +527,8 @@ inline DataStream& operator>>( DataStream& s, eosio::chain::data_range<T, eosio:
    fc::raw::unpack(s, length);
 
    //vector here serves as hash map where key is always an index
-   std::vector<bool> visited(T::PARAMS_COUNT, false);
+   const size_t params_count = T::PARAMS_COUNT + (ultra::is_ultra_mode() ? 1u : 0u);
+   std::vector<bool> visited(params_count, false);
    for (uint32_t i = 0; i < length; ++i) {
       fc::unsigned_int id;
       fc::raw::unpack(s, id);

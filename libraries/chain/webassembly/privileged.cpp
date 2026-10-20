@@ -43,6 +43,18 @@ namespace eosio { namespace chain { namespace webassembly {
       (void)legacy_ptr<int64_t>(std::move(cpu_weight));
    }
 
+   void interface::get_account_ram_usage( account_name account, legacy_ptr<int64_t> ram_bytes ) {
+      *ram_bytes = context.control.get_resource_limits_manager().get_account_ram_usage( account );
+   }
+
+   void interface::get_account_power_usage( account_name account, legacy_ptr<int64_t> power_usage ) {
+      *power_usage = context.control.get_resource_limits_manager().get_account_power_usage( account );
+   }
+
+   void interface::set_tx_ranking_algorithm( legacy_ptr<const uint32_t> algo ) {
+      context.control.get_mutable_resource_limits_manager().set_tx_ranking_algorithm( *algo );
+   }
+
    int64_t set_proposed_producers_common( apply_context& context, vector<producer_authority> && producers, bool validate_keys ) {
       EOS_ASSERT( producers.size() > 0
                   || !context.control.is_builtin_activated( builtin_protocol_feature_t::disallow_empty_producer_schedule ),
@@ -227,6 +239,9 @@ namespace eosio { namespace chain { namespace webassembly {
       fc::datastream<const char*> ds( packed_blockchain_parameters.data(), packed_blockchain_parameters.size() );
       chain::chain_config_v0 cfg;
       fc::raw::unpack(ds, cfg);
+      if( ultra::is_ultra_mode() ) {
+         cfg.make_proportional_block_resources();
+      }
       cfg.validate();
       context.db.modify( context.control.get_global_properties(),
          [&]( auto& gprops ) {

@@ -90,7 +90,20 @@ namespace eosio { namespace chain {
 
       uint32_t total_actions()const { return context_free_actions.size() + actions.size(); }
 
+      account_name get_payer()const {
+         if( !actions.empty() && !actions.front().authorization.empty() ) {
+            const auto& last_auth = actions.front().authorization.back();
+            if( last_auth.permission == "payer"_n )
+               return last_auth.actor;
+         }
+         return account_name();
+      }
+
       account_name first_authorizer()const {
+         if( ultra::is_ultra_mode() ) {
+            auto p = get_payer();
+            if( !p.empty() ) return p;
+         }
          for( const auto& a : actions ) {
             for( const auto& u : a.authorization )
                return u.actor;

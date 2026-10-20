@@ -177,6 +177,11 @@ namespace eosio::testing {
       for( const auto& p : builtin_protocol_feature_codenames ) {
          add_builtins( p.first );
       }
+      if( ultra::is_ultra_mode() ) {
+         for( const auto& p : ultra_builtin_protocol_feature_codenames ) {
+            add_builtins( p.first );
+         }
+      }
 
       return pfs;
    }
@@ -1461,6 +1466,11 @@ namespace eosio::testing {
       for( const auto& f : builtin_protocol_feature_codenames ) {
          builtins.push_back( f.first );
       }
+      if( ultra::is_ultra_mode() ) {
+         for( const auto& f : ultra_builtin_protocol_feature_codenames ) {
+            builtins.push_back( f.first );
+         }
+      }
 
       // Sorting is here to ensure a consistent order across platforms given that it is
       // pulling the items from an std::unordered_map. This order is important because
@@ -1484,6 +1494,7 @@ namespace eosio::testing {
          // from full protocol feature list such that existing tests can run.
          if(   f == builtin_protocol_feature_t::disable_deferred_trxs_stage_1
             || f == builtin_protocol_feature_t::disable_deferred_trxs_stage_2
+            || f == builtin_protocol_feature_t::disable_deferred
             || f == builtin_protocol_feature_t::savanna ) { // savanna depends on disable_deferred_trxs_stage_1 & 2
             continue;
          }

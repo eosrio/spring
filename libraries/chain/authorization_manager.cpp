@@ -530,6 +530,9 @@ namespace eosio { namespace chain {
          }
 
          for( const auto& declared_auth : act.authorization ) {
+            if( ultra::is_ultra_mode() && declared_auth.permission == "payer"_n ) {
+               continue;
+            }
 
             checktime();
 
@@ -649,6 +652,9 @@ namespace eosio { namespace chain {
 
       for (const auto& act : trx.actions ) {
          for (const auto& declared_auth : act.authorization) {
+            if( ultra::is_ultra_mode() && declared_auth.permission == "payer"_n ) {
+               continue;
+            }
             EOS_ASSERT( checker.satisfied(declared_auth), unsatisfied_authorization,
                         "transaction declares authority '${auth}', but does not have signatures for it.",
                         ("auth", declared_auth) );
